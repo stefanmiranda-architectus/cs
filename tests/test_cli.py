@@ -381,8 +381,8 @@ def test_self_update_runs_uv_and_checks_new_binary(monkeypatch):
     install = next(c for c in run.calls if c[1:3] == ["tool", "install"])
     assert install[0] == "/bin/uv" and install[-1].endswith("@v0.2.0") and "--quiet" not in install
     assert ["/bin/uv", "tool", "dir", "--bin"] in run.calls
-    exe_name = "cs.exe" if os.name == "nt" else "cs"
-    assert any(c[-1] == "--version" and c[0].replace("\\", "/") == f"/bindir/{exe_name}" for c in run.calls)
+    # _is_windows is patched False, so the binary is `cs`; only separators differ on Windows runners
+    assert any(c[-1] == "--version" and c[0].replace("\\", "/") == "/bindir/cs" for c in run.calls)
     assert "cs 9.9.9" in r.output and "a" * 12 in r.output
 
 
