@@ -54,6 +54,8 @@ def _search(name: str) -> str | None:
     # Our own PATH walk instead of shutil.which: before Python 3.12, which() on Windows
     # always looks in the current directory first, even with an explicit path=.
     for d in search_path().split(os.pathsep):
+        if not d or not os.path.isabs(d):
+            continue  # "" would mean the current directory
         for cand in _candidates(name):
             p = os.path.join(d, cand)
             if os.path.isfile(p) and os.access(p, os.X_OK):
