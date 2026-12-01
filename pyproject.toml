@@ -1,6 +1,6 @@
 [project]
 name = "claude-sandbox"
-version = "0.1.0"
+version = "0.2.0"
 description = "cs: run Claude Code in Docker Sandboxes (sbx) per project, with a default dev-tools kit"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import json
 import os
 import re
 import shlex
@@ -129,9 +130,10 @@ def check_project_path(path: Path) -> Path:
     return path
 
 
-def resolve_project(path: Path | str, require_repo: bool = False) -> Path:
+def resolve_project(path: Path | str, require_repo: bool = False, offer_init: bool = False) -> Path:
     """Resolve a path to its repo root if it is inside a repo, otherwise to the path itself
-    (which only --mount projects may be; pass require_repo=True for clone mode)."""
+    (which only --mount projects may be; pass require_repo=True for clone mode).
+    offer_init: for a plain folder, offer `git init` (only where a new clone sandbox is created)."""
     p = Path(path).expanduser()
     if "\n" in str(p) or "\r" in str(p):
         die("refusing a path that contains a newline")
@@ -143,7 +145,7 @@ def resolve_project(path: Path | str, require_repo: bool = False) -> Path:
         p = root
     elif require_repo:
         check_project_path(p)
-        if not _interactive() or not typer.confirm(
+        if not offer_init or not _interactive() or not typer.confirm(
                 f"{p} is not a git repository. The sandbox only gets committed work.\n"
                 f"Initialise a git repository here?", default=True, err=True):
             die(f"{p} is not a git repository. Clone mode needs one:\n"
@@ -167,15 +169,24 @@ def _interactive() -> bool:
 _SENSITIVE = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "id_rsa*",
               "id_ecdsa*", "id_ed25519*", "*.tfstate", "*.tfstate.*", "*.tfvars", "credentials*",
               "*credentials.json", "service-account*.json", ".npmrc", ".pypirc", ".netrc",
-              "*secret*", "*.kubeconfig", "kubeconfig")
-_TEMPLATES = (".example", ".sample", ".template", ".dist", ".tmpl")
+              "*secret*", "*.kubeconfig", "kubeconfig",
+              ".git-credentials", ".htpasswd", "*.keystore", "*.tfvars.json", "serviceaccountkey*.json",
+              "*token*", "*password*", "*.asc", "*.gpg", ".dockercfg", "*.ppk", "*.p8", ".boto",
+              ".vault_pass*", "*.kdbx", "wp-config.php")
+_SENSITIVE_DIRS = {"secret", "secrets", ".ssh", ".aws", ".gnupg", "private", ".docker"}
+_TEMPLATE_MARKERS = re.compile(r"\.(example|sample|template|dist|tmpl)(\.|$)")
+_BULKY_DIRS = {"node_modules", ".venv", "venv", "target", "dist", "build", "__pycache__"}
+_BULKY_FILES = 1000
 
 
 def _looks_sensitive(rel: str) -> bool:
-    base = rel.rsplit("/", 1)[-1].lower()
-    if base.endswith(_TEMPLATES):
+    parts = rel.lower().replace("\\", "/").split("/")
+    base = parts[-1]
+    if _TEMPLATE_MARKERS.search(base):
         return False
-    return any(fnmatch.fnmatch(base, pat) for pat in _SENSITIVE)
+    if any(d in _SENSITIVE_DIRS for d in parts[:-1]):
+        return True
+    return any(fnmatch.fnmatchcase(base, pat) for pat in _SENSITIVE)
 
 
 def _to_commit(project: Path) -> list[str]:
@@ -186,6 +197,45 @@ def _to_commit(project: Path) -> list[str]:
         if len(entry) > 3:
             out.append(entry[3:])
     return out
+
+
+def _gitignore_entry(rel: str) -> str:
+    """An anchored .gitignore line matching exactly the file `rel`."""
+    esc = "".join("\\" + c if c in "\\*?[]" else c for c in rel)
+    if esc[:1] in ("#", "!"):
+        esc = "\\" + esc
+    stripped = esc.rstrip(" ")
+    esc = stripped + "\\ " * (len(esc) - len(stripped))
+    return "/" + esc
+
+
+def _add_to_gitignore(project: Path, paths: list[str]) -> list[str]:
+    """Append entries for `paths` to .gitignore; returns the paths that are now covered."""
+    gi = project / ".gitignore"
+    if gi.is_symlink():
+        warn(".gitignore is a symlink; not writing through it. Add these to your ignore rules yourself.")
+        return []
+    ok, lines = [], []
+    for f in paths:
+        if "\n" in f or "\r" in f:
+            warn(f"can't write a .gitignore entry for a name with a newline: {safe_text(f)}")
+            continue
+        lines.append(_gitignore_entry(f))
+        ok.append(f)
+    if not ok:
+        return []
+    needs_nl = False
+    try:
+        if gi.exists():
+            with open(gi, "rb") as fh:
+                data = fh.read()
+            needs_nl = bool(data) and not data.endswith(b"\n")
+        with open(gi, "ab") as fh:
+            fh.write((b"\n" if needs_nl else b"") + "".join(l + "\n" for l in lines).encode("utf-8"))
+    except (OSError, UnicodeEncodeError) as e:
+        warn(f"could not update .gitignore: {e}")
+        return []
+    return ok
 
 
 def offer_initial_commit(project: Path) -> None:
@@ -202,13 +252,12 @@ def offer_initial_commit(project: Path) -> None:
         for f in sensitive:
             typer.echo(f"  {safe_text(f)}", err=True)
         if typer.confirm("Add them to .gitignore (recommended)?", default=True, err=True):
-            gi = project / ".gitignore"
-            text = gi.read_text(encoding="utf-8") if gi.exists() else ""
-            if text and not text.endswith("\n"):
-                text += "\n"
-            text += "".join(f"/{f}\n" for f in sensitive)
-            gi.write_text(text, encoding="utf-8")
-            info(f"Added {len(sensitive)} entr{'y' if len(sensitive) == 1 else 'ies'} to .gitignore")
+            done = _add_to_gitignore(project, sensitive)
+            if done:
+                # .gitignore doesn't affect files that are already staged
+                git(project, "--literal-pathspecs", "rm", "-r", "--cached", "-q", "--ignore-unmatch",
+                    "--", *done)
+                info(f"Added {len(done)} entr{'y' if len(done) == 1 else 'ies'} to .gitignore")
             files = _to_commit(project)
     typer.echo(f"\n{project} has no commits yet, and the sandbox only gets committed work.", err=True)
     if files:
@@ -217,18 +266,34 @@ def offer_initial_commit(project: Path) -> None:
             typer.echo(f"  {safe_text(f)}" + ("   <- looks sensitive" if _looks_sensitive(f) else ""), err=True)
         if len(files) > 30:
             typer.echo(f"  ... and {len(files) - 30} more", err=True)
+        bulky = sorted({p for f in files for p in f.split("/")[:-1] if p in _BULKY_DIRS})
+        if bulky or len(files) > _BULKY_FILES:
+            what = (", ".join(f"{b}/" for b in bulky) if bulky else f"{len(files)} files")
+            warn(f"the commit would include a lot of generated content ({what}); "
+                 "consider adding it to .gitignore first")
     else:
         typer.echo("There are no files yet; an empty initial commit would be made.", err=True)
+    typer.echo("The secret check is a heuristic by file name; it can miss secrets and can't see file "
+               "contents. Git hooks (e.g. pre-commit secret scanners) don't run for this commit. cs scans "
+               "the history with gitleaks before creating the sandbox.", err=True)
     if not typer.confirm("Create the initial commit now?", default=True, err=True):
         die(manual)
+    risky = [f for f in _to_commit(project) if _looks_sensitive(f)]  # final guard
+    if risky:
+        warn("these still look sensitive and would be committed:")
+        for f in risky:
+            typer.echo(f"  {safe_text(f)}", err=True)
+        if not typer.confirm("Commit these anyway?", default=False, err=True):
+            die("not committing; add them to .gitignore (or `git rm --cached` them) and try again")
     for args in (("add", "-A"), ("commit", "-q", "--allow-empty", "-m", "Initial commit")):
         r = git(project, *args)
         if r.returncode != 0:
             msg = (r.stderr or r.stdout).strip()
+            git(project, "reset", "-q")
             hint = ("\nSet your identity first: git config --global user.name 'Your Name' && "
                     "git config --global user.email you@example.com") if "identity" in msg.lower() or \
                 "user.email" in msg or "user.name" in msg else ""
-            die(f"git {args[0]} failed: {msg}{hint}")
+            die(f"git {args[0]} failed: {msg}{hint}\n(the index was restored; nothing is staged)")
     info("Created the initial commit.")
 
 
@@ -556,9 +621,12 @@ def launch(path: Path, agent_args: list[str], attach: bool = True, mount: bool =
            scan: bool = True, agent: Optional[str] = None, dry_run: bool = False) -> None:
     config.ensure()
     wanted = config.agent(agent) if agent is not None else config.agent()
-    project = resolve_project(path, require_repo=not mount)
+    project = resolve_project(path)
     name = sbx.name_for(project)
     box = sbx.get(name)
+    if not mount and repo_root(project) is None:
+        # Only a launch that is about to create a clone sandbox offers `git init`.
+        project = resolve_project(project, require_repo=True, offer_init=not box)
     rec = config.sandbox_record(name)
     if box and rec is None and box.workspaces and sbx._same_path(box.workspaces[0], config.copy_path(project)):
         config.record_sandbox(name, project, "clone", config.copy_path(project))  # state was lost; adopt it
@@ -1224,6 +1292,112 @@ def secrets_rm(
 
 
 # ---- misc -----------------------------------------------------------------------
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _editable_install() -> bool:
+    """True when cs runs from a source checkout (uv tool install --editable / dev)."""
+    try:
+        from importlib import metadata
+        raw = metadata.distribution("claude-sandbox").read_text("direct_url.json")
+        if raw:
+            return bool((json.loads(raw).get("dir_info") or {}).get("editable"))
+    except Exception:
+        pass  # metadata missing or unreadable: fall back to looking at the path
+    here = Path(__file__).resolve()
+    return not any(part in ("site-packages", "dist-packages") for part in here.parts)
+
+
+def _uv_out(uv: str, *args: str) -> str | None:
+    try:
+        r = subprocess.run([uv, *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    out = (r.stdout or "").strip()
+    return out if r.returncode == 0 and out else None
+
+
+def _installer_command(ref: str, windows: bool) -> str:
+    from . import REPO_URL
+    raw = REPO_URL.replace("https://github.com/", "https://raw.githubusercontent.com/") + "/main/"
+    if windows:
+        pre = f"$env:CS_REF = '{ref}'; " if ref != "main" else ""
+        return f"{pre}irm {raw}install.ps1 | iex"
+    pre = f"CS_REF={shlex.quote(ref)} " if ref != "main" else ""
+    return f"curl -fsSL {raw}install.sh | {pre}sh"
+
+
+def _resolved_commit(ref: str) -> str | None:
+    from . import REPO_URL
+    if re.fullmatch(r"[0-9a-f]{40}", ref):
+        return ref
+    git_exe = exe.find("git")
+    if not git_exe:
+        return None
+    try:
+        r = subprocess.run([git_exe, "ls-remote", REPO_URL, ref, f"{ref}^{{}}"], capture_output=True,
+                           text=True, timeout=15, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = [ln.split() for ln in (r.stdout or "").splitlines() if ln.strip()]
+    peeled = [p[0] for p in lines if len(p) == 2 and p[1].endswith("^{}")]
+    plain = [p[0] for p in lines if len(p) == 2 and not p[1].endswith("^{}")]
+    sha = (peeled or plain or [None])[0]
+    return sha if sha and re.fullmatch(r"[0-9a-f]{40}", sha) else None
+
+
+@app.command("self-update")
+def self_update(
+    ref: str = typer.Option("main", "--ref", help="Branch, tag or commit to install."),
+) -> None:
+    """Update cs to the latest version from GitHub."""
+    from . import REPO_URL
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", ref) or ".." in ref or "//" in ref
+            or ref.endswith("/")):
+        die(f"invalid ref {ref!r}")
+    if _editable_install():
+        die(f"cs is running from a source checkout ({Path(__file__).resolve().parents[2]}); "
+            "update it with git pull there instead")
+    windows = _is_windows()
+    if windows:
+        # Replacing the running cs.exe isn't safe (uv --force removes the running tool environment),
+        # so hand the update to the installer in a fresh shell.
+        info("On Windows, update by running the installer in PowerShell (cs can't replace itself while running):")
+        typer.echo(_installer_command(ref, True))
+        return
+    uv = exe.find("uv")
+    if not uv:
+        die(f"uv not found on PATH; re-run the installer: {_installer_command(ref, False)}")
+    tools = _uv_out(uv, "tool", "dir")
+    if tools:
+        try:
+            under = Path(__file__).resolve().is_relative_to(Path(tools).resolve())
+        except (OSError, ValueError):
+            under = True
+        if not under:
+            die("this cs wasn't installed by `uv tool`, so it can't update itself; "
+                f"re-run the installer: {_installer_command(ref, False)}")
+    info(f"Updating cs from {REPO_URL} ({ref}) ...")
+    rc = subprocess.run([uv, "tool", "install", "--force", "--python", "3.13",
+                         f"git+{REPO_URL}@{ref}"]).returncode
+    if rc != 0:
+        die(f"update failed; re-run the installer: {_installer_command(ref, False)}", rc)
+    bindir = _uv_out(uv, "tool", "dir", "--bin")
+    new_cs = str(Path(bindir) / "cs") if bindir else None
+    version = ""
+    if new_cs:
+        try:  # run the freshly installed binary, not this (old) process
+            r = subprocess.run([new_cs, "--version"], capture_output=True, text=True, encoding="utf-8",
+                               errors="replace")
+            version = (r.stdout or "").strip() if r.returncode == 0 else ""
+        except OSError:
+            pass
+    commit = _resolved_commit(ref)
+    where = f"{ref} @ {commit[:12]}" if commit else ref
+    info(f"Updated: {version or 'cs (version check failed)'} ({where})")
+
 
 @app.command()
 def doctor() -> None:

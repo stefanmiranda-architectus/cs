@@ -7,19 +7,29 @@ one sandbox per project, with a default dev-tools kit and per-project network al
 
 Linux / macOS:
 ```bash
-uv tool install --editable ~/workspace/claude-dev-sandbox   # edits here apply immediately
-cs doctor
+curl -fsSL https://raw.githubusercontent.com/stefanmiranda-architectus/cs/main/install.sh | sh
 ```
 
 Windows (PowerShell):
 ```powershell
-winget install astral-sh.uv
-uv tool install --editable $HOME\workspace\claude-dev-sandbox
-cs doctor
+irm https://raw.githubusercontent.com/stefanmiranda-architectus/cs/main/install.ps1 | iex
 ```
 
+The installer sets up [uv](https://docs.astral.sh/uv/) if you don't have it (it brings its own
+Python, so you need neither), installs `cs` into `~/.local/bin` (`%USERPROFILE%\.local\bin` on
+Windows), adds that to your PATH and runs `cs doctor`. Open a new terminal afterwards. Prefer to
+read the script first? Download it, read it, then run it. `CS_REF=<tag|commit>` installs a
+specific version.
+
+- Update: `cs self-update` (or `cs self-update --ref <tag>`)
+- Uninstall: `uv tool uninstall claude-sandbox` (your config in `~/.config/claude-sandbox` and
+  sandboxes are left alone; remove sandboxes first with `cs rm`)
+
+Working on cs itself: `uv tool install --editable <checkout>` so edits apply immediately
+(`cs self-update` then refuses and tells you to `git pull` instead).
+
 Requires the `sbx` CLI (Docker Sandboxes, signed in, and a login for your agent: see
-[Choosing the agent](#choosing-the-agent)), git with `user.name`/`user.email` set, and `uv`.
+[Choosing the agent](#choosing-the-agent)), git with `user.name`/`user.email` set.
 `cs` resolves `git`, `sbx`, `docker` and `gitleaks` once to absolute paths using a `PATH` without
 `.`, empty or relative entries and without the current directory (so a planted `git.exe` in a project
 can't run), and on Windows it needs the real `sbx.exe`: a `.cmd`/`.bat` shim is refused. The secret scan uses a recent `gitleaks` if it's on your PATH, otherwise Docker

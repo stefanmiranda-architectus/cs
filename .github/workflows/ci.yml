@@ -23,3 +23,55 @@ jobs:
       - run: uv run --locked --group dev pytest -q
       - name: CLI smoke test
         run: uv run cs --help
+
+  # The real one-line installers, installing this exact commit. Same-repo runs only: fork PRs
+  # can't fetch the head commit from this repository.
+  install-linux:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    # A clean container, so uv is definitely not preinstalled.
+    container: debian:trixie-slim
+    env:
+      CS_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Prerequisites
+        run: apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: install.sh
+        run: |
+          if command -v uv; then echo 'uv is preinstalled'; exit 1; fi
+          sh install.sh
+          grep -q '\.local/bin' ~/.profile
+      - name: cs is on a fresh login shell's PATH
+        run: env -i HOME="$HOME" PATH=/usr/bin:/bin bash -lc 'cs --version'
+      - name: cs self-update (non-editable install)
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          cs self-update --ref "$CS_REF"
+          cs --version
+
+  install-windows:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    env:
+      CS_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: install.ps1
+        shell: pwsh
+        run: |
+          $existing = Get-Command uv -ErrorAction SilentlyContinue
+          if ($existing) {
+            Write-Host "notice: uv is preinstalled at $($existing.Source); removing it from PATH for this step"
+            $dir = Split-Path $existing.Source
+            $env:Path = (($env:Path -split ';') | Where-Object { $_ -and $_ -ne $dir }) -join ';'
+          }
+          ./install.ps1
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (-not ($userPath -split ';' | Where-Object { $_ -like '*\.local\bin' })) { throw 'install dir not added to user PATH' }
+          $cs = "$env:USERPROFILE\.local\bin\cs.exe"
+          & $cs --version
+          if ($LASTEXITCODE -ne 0) { throw 'cs --version failed' }
+          $out = (& $cs self-update 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw 'cs self-update failed' }
+          if ($out -notmatch 'irm .*install\.ps1 \| iex') { throw "cs self-update did not print the installer command: $out" }
