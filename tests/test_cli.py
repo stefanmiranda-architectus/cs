@@ -240,3 +240,76 @@ def test_shell_quote_only_when_needed():
 def test_shell_quote_powershell_specials():
     assert cli.shell_quote("a,b", windows=True) == "'a,b'"
     assert cli.shell_quote("@x", windows=True) == "'@x'"
+
+
+# ---- initial commit / git init offer -------------------------------------------------
+
+import subprocess as _sp
+
+
+def _git(path, *args):
+    return _sp.run(["git", "-C", str(path), *args], capture_output=True, text=True).stdout.strip()
+
+
+def _fresh_repo(tmp_path):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    _git(proj, "init", "-q")
+    _git(proj, "config", "user.name", "T")
+    _git(proj, "config", "user.email", "t@example.com")
+    (proj / "main.py").write_text("print('hi')\n", encoding="utf-8")
+    (proj / ".env").write_text("SECRET=x\n", encoding="utf-8")
+    (proj / ".env.example").write_text("SECRET=\n", encoding="utf-8")
+    return proj
+
+
+def _answers(monkeypatch, *answers):
+    it = iter(answers)
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    monkeypatch.setattr(cli.typer, "confirm", lambda *a, **k: next(it))
+
+
+@pytest.mark.parametrize("rel,sensitive", [
+    (".env", True), ("config/.env.local", True), ("prod.env", True), ("server.key", True),
+    ("certs/site.pem", True), ("id_rsa", True), ("terraform.tfstate", True), ("vars.tfvars", True),
+    ("credentials.json", True), ("app/client_secret.json", True), (".npmrc", True),
+    (".env.example", False), (".env.sample", False), ("main.py", False), ("README.md", False),
+    ("keys.py", False),
+])
+def test_looks_sensitive(rel, sensitive):
+    assert cli._looks_sensitive(rel) is sensitive
+
+
+def test_initial_commit_ignores_secrets_and_commits(cfg, tmp_path, monkeypatch):
+    proj = _fresh_repo(tmp_path)
+    _answers(monkeypatch, True, True)  # add to .gitignore, then commit
+    cli.offer_initial_commit(proj)
+    committed = _git(proj, "ls-files").splitlines()
+    assert "main.py" in committed and ".env.example" in committed and ".gitignore" in committed
+    assert ".env" not in committed
+    assert "/.env" in (proj / ".gitignore").read_text(encoding="utf-8")
+
+
+def test_initial_commit_declined_or_noninteractive_stops(cfg, tmp_path, monkeypatch):
+    proj = _fresh_repo(tmp_path)
+    _answers(monkeypatch, False, False)
+    with pytest.raises(typer.Exit):
+        cli.offer_initial_commit(proj)
+    assert _git(proj, "rev-parse", "-q", "--verify", "HEAD") == ""
+    monkeypatch.setattr(cli, "_interactive", lambda: False)
+    with pytest.raises(typer.Exit):
+        cli.offer_initial_commit(proj)
+
+
+def test_offer_git_init_for_plain_folder(cfg, tmp_path, monkeypatch):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    _answers(monkeypatch, True)
+    assert cli.resolve_project(plain, require_repo=True) == plain.resolve()
+    assert (plain / ".git").is_dir()
+    other = tmp_path / "other"
+    other.mkdir()
+    _answers(monkeypatch, False)
+    with pytest.raises(typer.Exit):
+        cli.resolve_project(other, require_repo=True)
+    assert not (other / ".git").exists()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import os
 import re
 import shlex
@@ -141,10 +142,94 @@ def resolve_project(path: Path | str, require_repo: bool = False) -> Path:
     if root is not None:
         p = root
     elif require_repo:
-        die(f"{p} is not a git repository. Clone mode needs one:\n"
-            f"  git -C {p} init && git -C {p} add -A && git -C {p} commit -m 'Initial commit'\n"
-            f"or use `cs open --mount` to bind-mount it writable (less safe).")
+        check_project_path(p)
+        if not _interactive() or not typer.confirm(
+                f"{p} is not a git repository. The sandbox only gets committed work.\n"
+                f"Initialise a git repository here?", default=True, err=True):
+            die(f"{p} is not a git repository. Clone mode needs one:\n"
+                f"  git -C {shell_quote(str(p))} init\n"
+                f"or use `cs open --mount` to bind-mount it writable (less safe).")
+        r = git(p, "init", "-q")
+        if r.returncode != 0:
+            die(f"git init failed: {r.stderr.strip()}")
+        info(f"Initialised a git repository in {p}")
     return check_project_path(p)
+
+
+def _interactive() -> bool:
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+# Files that usually hold secrets; templates like .env.example are fine to commit.
+_SENSITIVE = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "id_rsa*",
+              "id_ecdsa*", "id_ed25519*", "*.tfstate", "*.tfstate.*", "*.tfvars", "credentials*",
+              "*credentials.json", "service-account*.json", ".npmrc", ".pypirc", ".netrc",
+              "*secret*", "*.kubeconfig", "kubeconfig")
+_TEMPLATES = (".example", ".sample", ".template", ".dist", ".tmpl")
+
+
+def _looks_sensitive(rel: str) -> bool:
+    base = rel.rsplit("/", 1)[-1].lower()
+    if base.endswith(_TEMPLATES):
+        return False
+    return any(fnmatch.fnmatch(base, pat) for pat in _SENSITIVE)
+
+
+def _to_commit(project: Path) -> list[str]:
+    """Paths `git add -A` would stage (untracked and modified, minus .gitignore'd)."""
+    r = git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    out = []
+    for entry in r.stdout.split("\0"):
+        if len(entry) > 3:
+            out.append(entry[3:])
+    return out
+
+
+def offer_initial_commit(project: Path) -> None:
+    """The repo has no commits: show what would be committed, catch likely secrets, and
+    offer to make the first commit (clone mode needs one)."""
+    manual = (f"{project} has no commits yet; clone mode needs at least one "
+              f"(git -C {shell_quote(str(project))} commit --allow-empty -m 'Initial commit')")
+    if not _interactive():
+        die(manual)
+    files = _to_commit(project)
+    sensitive = [f for f in files if _looks_sensitive(f)]
+    if sensitive:
+        warn("these look like they hold secrets and aren't in .gitignore:")
+        for f in sensitive:
+            typer.echo(f"  {safe_text(f)}", err=True)
+        if typer.confirm("Add them to .gitignore (recommended)?", default=True, err=True):
+            gi = project / ".gitignore"
+            text = gi.read_text(encoding="utf-8") if gi.exists() else ""
+            if text and not text.endswith("\n"):
+                text += "\n"
+            text += "".join(f"/{f}\n" for f in sensitive)
+            gi.write_text(text, encoding="utf-8")
+            info(f"Added {len(sensitive)} entr{'y' if len(sensitive) == 1 else 'ies'} to .gitignore")
+            files = _to_commit(project)
+    typer.echo(f"\n{project} has no commits yet, and the sandbox only gets committed work.", err=True)
+    if files:
+        typer.echo(f"An initial commit would include {len(files)} file(s):", err=True)
+        for f in files[:30]:
+            typer.echo(f"  {safe_text(f)}" + ("   <- looks sensitive" if _looks_sensitive(f) else ""), err=True)
+        if len(files) > 30:
+            typer.echo(f"  ... and {len(files) - 30} more", err=True)
+    else:
+        typer.echo("There are no files yet; an empty initial commit would be made.", err=True)
+    if not typer.confirm("Create the initial commit now?", default=True, err=True):
+        die(manual)
+    for args in (("add", "-A"), ("commit", "-q", "--allow-empty", "-m", "Initial commit")):
+        r = git(project, *args)
+        if r.returncode != 0:
+            msg = (r.stderr or r.stdout).strip()
+            hint = ("\nSet your identity first: git config --global user.name 'Your Name' && "
+                    "git config --global user.email you@example.com") if "identity" in msg.lower() or \
+                "user.email" in msg or "user.name" in msg else ""
+            die(f"git {args[0]} failed: {msg}{hint}")
+    info("Created the initial commit.")
 
 
 def _project(project: Path) -> tuple[Path, str]:
@@ -496,8 +581,7 @@ def launch(path: Path, agent_args: list[str], attach: bool = True, mount: bool =
         use_agent = wanted
     if mode == "clone":
         if not has_commits(project):
-            die(f"{project} has no commits yet; clone mode needs at least one "
-                f"(git -C {shell_quote(str(project))} commit --allow-empty -m 'Initial commit')")
+            offer_initial_commit(project)
         warn_uncommitted(project)
     if not box:
         if scan:
