@@ -68,7 +68,7 @@ def test_agent_catalogue():
 def test_create_args_per_agent(tmp_path):
     kit = Path("/kit")
     claude = agents.create_args("claude", "n", kit, ["--clone", "/copy"])
-    assert claude == ["create", "claude", "--kit", "/kit", "--name", "n", "--clone", "/copy"]
+    assert claude == ["create", "claude", "--kit", str(kit), "--name", "n", "--clone", "/copy"]
     cp = agents.create_args("copilot", "n", kit, ["--clone", "/copy"])
     assert cp[:2] == ["create", "copilot"]
     assert ["--env", "COPILOT_CUSTOM_INSTRUCTIONS_DIRS=/etc/cs-agent"] == cp[cp.index("--env"):cp.index("--env") + 2]
@@ -324,14 +324,16 @@ def test_exe_search_ignores_cwd_and_relative_entries(tmp_path, monkeypatch):
     bindir, cwd = tmp_path / "bin", tmp_path / "work"
     bindir.mkdir()
     cwd.mkdir()
+    name = "fake-tool.exe" if os.name == "nt" else "fake-tool"  # Windows only finds PATHEXT names
     for d in (bindir, cwd):
-        f = d / "fake-tool"
+        f = d / name
         f.write_text("#!/bin/sh\n", encoding="utf-8")
         f.chmod(0o755)
     monkeypatch.chdir(cwd)
     monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(cwd), "relative/dir", str(bindir)]))
     exe.reset()
-    assert exe.find("fake-tool") == str(bindir / "fake-tool")
+    found = exe.find("fake-tool")
+    assert found and Path(found).resolve() == (bindir / name).resolve()
     monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(cwd)]))
     exe.reset()
     assert exe.find("fake-tool") is None

@@ -225,3 +225,18 @@ def test_scan_skipped_when_disabled(cfg, tmp_path, monkeypatch):
     config.CONFIG_FILE.write_text("scan_on_create = false\n", encoding="utf-8")
     monkeypatch.setattr(scanner, "scan", lambda *a, **k: pytest.fail("scan must not run"))
     cli.precreate_scan(tmp_path, mount=False)
+
+
+def test_shell_quote_only_when_needed():
+    for windows in (True, False):
+        assert cli.shell_quote("topic/x", windows=windows) == "topic/x"
+        assert cli.shell_quote("--name", windows=windows) == "--name"
+        assert cli.shell_quote("shell(gh api)", windows=windows) == "'shell(gh api)'"
+        assert cli.shell_quote("$(id)", windows=windows) == "'$(id)'"
+    assert cli.shell_quote("it's", windows=True) == "'it''s'"
+    assert cli.shell_quote("", windows=True) == "''"
+
+
+def test_shell_quote_powershell_specials():
+    assert cli.shell_quote("a,b", windows=True) == "'a,b'"
+    assert cli.shell_quote("@x", windows=True) == "'@x'"

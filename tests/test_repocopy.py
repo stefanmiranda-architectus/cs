@@ -190,7 +190,7 @@ def test_parent_repo_is_not_mistaken_for_the_copy(project, tmp_path, monkeypatch
     (copy / "stray.txt").write_text("x", encoding="utf-8")  # a dir without .git, inside the parent repo
     repocopy.sync(project)
     assert (copy / ".git").is_dir() and not (copy / "stray.txt").exists()
-    assert run(copy, "rev-parse", "--show-toplevel") == str(copy.resolve())
+    assert Path(run(copy, "rev-parse", "--show-toplevel")).resolve() == copy.resolve()  # git prints C:/... on Windows
     # the parent repo got nothing
     assert run(cache, "for-each-ref") == ""
 

@@ -100,8 +100,12 @@ def safe_text(value: str) -> str:
 
 
 def shell_quote(value: str, windows: bool | None = None) -> str:
-    """Quote for pasting into a shell: shlex.quote on POSIX, single quotes on Windows (PowerShell)."""
+    """Quote for pasting into a shell when needed: shlex.quote on POSIX, single quotes on
+    Windows (PowerShell). Plain values like `topic/x` or `--name` are left as they are."""
     if (os.name == "nt") if windows is None else windows:
+        # No @ (splatting) or , (array) — both mean something to PowerShell unquoted.
+        if re.fullmatch(r"[A-Za-z0-9_./:=%+-]+", value):
+            return value
         return "'" + value.replace("'", "''") + "'"
     return shlex.quote(value)
 
