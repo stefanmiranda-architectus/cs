@@ -381,7 +381,8 @@ def test_self_update_runs_uv_and_checks_new_binary(monkeypatch):
     install = next(c for c in run.calls if c[1:3] == ["tool", "install"])
     assert install[0] == "/bin/uv" and install[-1].endswith("@v0.2.0") and "--quiet" not in install
     assert ["/bin/uv", "tool", "dir", "--bin"] in run.calls
-    assert ["/bindir/cs", "--version"] in run.calls or ["/bindir\\cs", "--version"] in run.calls
+    exe_name = "cs.exe" if os.name == "nt" else "cs"
+    assert any(c[-1] == "--version" and c[0].replace("\\", "/") == f"/bindir/{exe_name}" for c in run.calls)
     assert "cs 9.9.9" in r.output and "a" * 12 in r.output
 
 
@@ -465,7 +466,7 @@ def test_gitignore_entry_escaping():
 
 def test_special_names_hidden_from_status_after_ignore(cfg, tmp_path):
     proj = _fresh_repo(tmp_path)
-    names = ["a[1].env", "x*.env", "#h.env"]
+    names = ["a[1].env", "#h.env"] + ([] if os.name == "nt" else ["x*.env"])  # '*' is invalid on Windows
     for n in names:
         (proj / n).write_text("x", encoding="utf-8")
     assert cli._add_to_gitignore(proj, names) == names
