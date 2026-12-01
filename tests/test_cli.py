@@ -16,7 +16,7 @@ runner = CliRunner()
 @pytest.fixture
 def launches(monkeypatch):
     calls = []
-    monkeypatch.setattr(cli, "launch", lambda p, a, attach=True, mount=False, scan=True, agent=None, dry_run=False: calls.append((p, a, attach, mount, scan)))
+    monkeypatch.setattr(cli, "launch", lambda p, a, attach=True, mount=False, scan=True, agent=None, dry_run=False, permission_mode=None: calls.append((p, a, attach, mount, scan)))
     return calls
 
 
@@ -571,3 +571,12 @@ def test_sync_in_plain_folder_does_not_offer_git_init(cfg, tmp_path, monkeypatch
     monkeypatch.setattr(cli.typer, "confirm", lambda *a, **k: asked.append(a) or True)
     r = runner.invoke(cli.app, ["sync", str(plain)])
     assert r.exit_code != 0 and not asked and not (plain / ".git").exists()
+
+
+def test_open_permission_mode_flag(cfg, tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli, "launch", lambda p, a, **kw: calls.append(kw.get("permission_mode")))
+    monkeypatch.chdir(tmp_path)
+    assert runner.invoke(cli.app, ["open", "--permission-mode", "plan"]).exit_code == 0
+    assert runner.invoke(cli.app, ["open"]).exit_code == 0
+    assert calls == ["plan", None]  # validation happens in launch (see test_bad_permission_mode_fails_before_creating)

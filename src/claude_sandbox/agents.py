@@ -8,6 +8,7 @@ copilot guardrails: `--deny-tool` flags on every `sbx run` (command + first subc
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from . import config
@@ -69,10 +70,24 @@ def run_flags(agent: str) -> list[str]:
     return args
 
 
-def agent_args(agent: str, user_args: list[str]) -> list[str]:
+def claude_mode_settings(mode: str) -> str:
+    """--settings JSON that starts Claude in `mode`. sbx always launches Claude with
+    --dangerously-skip-permissions, which beats --permission-mode, so bypass has to be
+    disabled for any other mode to take effect (verified with Claude Code 2.1.x)."""
+    return json.dumps({"permissions": {"disableBypassPermissionsMode": "disable", "defaultMode": mode}},
+                      separators=(",", ":"))
+
+
+def agent_args(agent: str, user_args: list[str], claude_mode: str = "bypassPermissions") -> list[str]:
     """Arguments after `--` for the agent itself. For copilot the deny rules come first: sbx
     only appends them to `copilot --yolo` when the first one starts with '-'."""
     args: list[str] = []
+    if agent == "claude" and claude_mode != "bypassPermissions":
+        args += ["--settings", claude_mode_settings(claude_mode)]
+    elif agent == "claude" and user_args and not user_args[0].startswith("-"):
+        # sbx only adds --dangerously-skip-permissions when the first arg starts with '-'
+        # (or there are none); a bare prompt would otherwise start Claude without it.
+        args += ["--dangerously-skip-permissions"]
     if agent == "copilot":
         for rule in COPILOT_DENY_TOOLS:
             args += ["--deny-tool", rule]

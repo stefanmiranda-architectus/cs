@@ -97,7 +97,7 @@ token with Copilot access). `cs doctor` reports the configured agent and whether
 | Instructions | `/etc/claude-code/CLAUDE.md` (read automatically) | `/etc/cs-agent/AGENTS.md`, found through `COPILOT_CUSTOM_INSTRUCTIONS_DIRS=/etc/cs-agent` (set at creation and on every `sbx run`) |
 | Commit attribution | disabled by managed settings | `copilot config includeCoAuthoredBy false`, run once after creation |
 | Network | Anthropic + kit rules | `*.githubcopilot.com`, `copilot.github.com`, `github.com`, `api.github.com` ... (the copilot kit's rules) + kit rules |
-| Runs as | `claude` (permission prompts off) | `copilot --yolo` (prompts off; `--deny-tool` still wins) |
+| Runs as | `claude` in **auto** mode by default (see below) | `copilot --yolo` (prompts off; `--deny-tool` still wins) |
 
 Both agents use the same kit, clone mode, `cs token`, `cs fetch`, domain lists and registry denies. In a
 Copilot sandbox `GH_TOKEN` and `COPILOT_GITHUB_TOKEN` both hold the placeholder `proxy-managed`, and `cs token`
@@ -169,7 +169,17 @@ with a repo-scoped token, that makes "open a PR" the worst it can do.
 `cs token`; `cs` never runs git fetch on your host for it). Avoid it: the agent could then
 plant git hooks, `.envrc`, editor tasks or package scripts that run **on your host**.
 
-**The sandbox is the security boundary.** The agent runs with permission prompts off and has
+**Claude's permission mode.** Claude starts in **auto** mode: a classifier approves actions it
+judges safe and asks about risky ones. Change the default with `claude_permission_mode` in
+`config.toml`, or per session with `cs open --permission-mode <mode>`: `auto`, `acceptEdits` (file
+edits go through, commands ask), `default` or `manual` (everything asks), `plan`, `dontAsk`, or
+`bypassPermissions` (nothing asks). sbx always launches Claude with
+`--dangerously-skip-permissions`, so for any mode other than `bypassPermissions` cs passes
+`--settings` that disable bypass and set the mode; that also means you can't switch into bypass
+from inside such a session (arguments you pass yourself after `--` can still override it).
+Copilot always runs with `--yolo`; `--permission-mode` doesn't apply to it.
+
+**The sandbox is the security boundary.** Whatever the mode, the agent has
 root inside the sandbox. What protects you is the isolation: the clean read-only source, no
 host credentials, and deny-by-default networking. The deny rules (`managed-settings.json` for Claude,
 `--deny-tool` for Copilot) and the guidance in the kit's `AGENTS.md` are guardrails against accidents, not

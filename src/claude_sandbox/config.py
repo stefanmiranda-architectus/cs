@@ -70,6 +70,12 @@ scan_on_create = true
 
 # Coding agent for new sandboxes: "claude" or "copilot" (override with `cs open --agent`).
 agent = "claude"
+
+# Claude Code's permission mode in the sandbox (override per launch with `cs open --permission-mode`):
+# "auto" (a classifier approves safe actions and asks about risky ones), "acceptEdits" (file edits
+# auto-approved, commands ask), "default"/"manual" (everything asks), "plan", "dontAsk", or
+# "bypassPermissions" (nothing asks; the sandbox is the boundary).
+claude_permission_mode = "auto"
 """
 
 _DEFAULT_BASELINE = """\
@@ -199,6 +205,18 @@ def agent(override: str | None = None) -> str:
     if value not in AGENTS:
         where = "--agent" if override is not None else f"{CONFIG_FILE}: 'agent'"
         raise ConfigError(f"{where} must be one of: {', '.join(AGENTS)} (got {value!r})")
+    return value
+
+
+CLAUDE_MODES = ("acceptEdits", "default", "manual", "plan", "auto", "dontAsk", "bypassPermissions")
+
+
+def claude_permission_mode(override: str | None = None) -> str:
+    """Claude Code's permission mode for sandbox sessions (default: auto)."""
+    value = override if override is not None else _load().get("claude_permission_mode", "auto")
+    if value not in CLAUDE_MODES:
+        where = "--permission-mode" if override is not None else f"{CONFIG_FILE}: 'claude_permission_mode'"
+        raise ConfigError(f"{where} must be one of: {', '.join(CLAUDE_MODES)} (got {value!r})")
     return value
 
 

@@ -610,17 +610,21 @@ def create(name: str, project: Path, mount: bool, agent: str) -> None:
         setup_sandbox_git(name, project)
 
 
-def run_argv(name: str, project: Path, agent: str, user_args: list[str]) -> list[str]:
+def run_argv(name: str, project: Path, agent: str, user_args: list[str],
+             claude_mode: Optional[str] = None) -> list[str]:
     """The `sbx run` arguments (without the sbx executable) that attach to the sandbox."""
-    extra = agents.agent_args(agent, user_args)
+    mode = config.claude_permission_mode(claude_mode) if agent == "claude" else "bypassPermissions"
+    extra = agents.agent_args(agent, user_args, claude_mode=mode)
     return ["run", "--name", name, *agents.run_flags(agent), *secrets.run_args(name, project),
             *(["--", *extra] if extra else [])]
 
 
 def launch(path: Path, agent_args: list[str], attach: bool = True, mount: bool = False,
-           scan: bool = True, agent: Optional[str] = None, dry_run: bool = False) -> None:
+           scan: bool = True, agent: Optional[str] = None, dry_run: bool = False,
+           permission_mode: Optional[str] = None) -> None:
     config.ensure()
     wanted = config.agent(agent) if agent is not None else config.agent()
+    config.claude_permission_mode(permission_mode)  # fail before touching anything
     project = resolve_project(path)
     name = sbx.name_for(project)
     box = sbx.get(name)
@@ -647,6 +651,8 @@ def launch(path: Path, agent_args: list[str], attach: bool = True, mount: bool =
                  f"To switch: cs rebuild --agent {agent}")
     else:
         use_agent = wanted
+    if permission_mode is not None and use_agent != "claude":
+        warn(f"--permission-mode only applies to Claude; this sandbox runs {use_agent}")
     if mode == "clone":
         if not has_commits(project):
             offer_initial_commit(project)
@@ -664,7 +670,7 @@ def launch(path: Path, agent_args: list[str], attach: bool = True, mount: bool =
             warn("agent arguments are ignored with --detach")
         info(f"Sandbox {name} is ready; attach with `cs open {shell_quote(str(project))}`")
         return
-    argv = run_argv(name, project, use_agent, agent_args)
+    argv = run_argv(name, project, use_agent, agent_args, claude_mode=permission_mode)
     if dry_run:
         typer.echo(" ".join(["sbx", *(shell_quote(a) for a in argv)]))
         return
@@ -694,6 +700,10 @@ def open_cmd(
     agent: Optional[str] = AGENT_OPTION,
     dry_run: bool = typer.Option(False, "--dry-run", hidden=True,
                                  help="Prepare the sandbox, then print the `sbx run` command instead of running it."),
+    permission_mode: Optional[str] = typer.Option(
+        None, "--permission-mode",
+        help="Claude Code permission mode for this session (default: claude_permission_mode in "
+             "config.toml, auto): auto, acceptEdits, default, manual, plan, dontAsk, bypassPermissions."),
 ) -> None:
     """Start or re-attach the sandbox for PATH. e.g. `cs open . -- --continue`"""
     tokens = list(tokens or [])
@@ -702,7 +712,8 @@ def open_cmd(
         path = Path(tokens.pop(0))
     if tokens and tokens[0] == "--":
         tokens.pop(0)
-    launch(path, tokens, attach=not detach, mount=mount, scan=not no_scan, agent=agent, dry_run=dry_run)
+    launch(path, tokens, attach=not detach, mount=mount, scan=not no_scan, agent=agent, dry_run=dry_run,
+           permission_mode=permission_mode)
 
 
 @app.command()

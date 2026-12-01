@@ -98,7 +98,8 @@ def test_launch_claude_by_default(world):
     name = create[create.index("--name") + 1]
     assert config.sandbox_record(name)["agent"] == "claude"
     assert world.execs() and not any(e[:1] == ("copilot",) for e in world.execs())
-    assert world.attached == [["run", "--name", name]]
+    # default claude_permission_mode is auto: bypass disabled via --settings
+    assert world.attached == [["run", "--name", name, *["--", "--settings", agents.claude_mode_settings("auto")]]]
 
 
 def test_launch_copilot_create_and_run(world):
@@ -148,7 +149,7 @@ def test_legacy_record_without_agent_is_claude(world):
     config.STATE_FILE.write_text(json.dumps(raw))
     assert config.sandbox_record(name)["agent"] == "claude"
     cli.launch(world.project, [])
-    assert world.attached[-1] == ["run", "--name", name]
+    assert world.attached[-1] == ["run", "--name", name, *["--", "--settings", agents.claude_mode_settings("auto")]]
 
 
 def test_rebuild_keeps_or_switches_agent(world, monkeypatch):
@@ -370,3 +371,53 @@ def test_domain_add_private_flag(cfg, tmp_path, monkeypatch):
     r = runner.invoke(cli.app, ["domain", "add", "192.168.1.5", "--private", "-p", str(proj)])
     assert r.exit_code == 0, r.output
     assert config.read_domains(config.project_file(proj)) == ["192.168.1.5"]
+
+
+# ---- Claude permission mode -------------------------------------------------------
+
+
+def test_claude_mode_settings_disable_bypass_and_set_mode():
+    s = json.loads(agents.claude_mode_settings("acceptEdits"))
+    assert s == {"permissions": {"disableBypassPermissionsMode": "disable", "defaultMode": "acceptEdits"}}
+
+
+def test_agent_args_per_claude_mode():
+    args = agents.agent_args("claude", ["--continue"], claude_mode="acceptEdits")
+    assert args[0] == "--settings" and args[-1] == "--continue"  # first arg starts with '-' (sbx contract)
+    assert agents.agent_args("claude", ["--continue"], claude_mode="bypassPermissions") == ["--continue"]
+    assert "--settings" not in agents.agent_args("copilot", [], claude_mode="acceptEdits")
+
+
+def test_claude_permission_mode_config(cfg):
+    from claude_sandbox import config
+    assert config.claude_permission_mode() == "auto"  # default, also when the key is missing
+    config.CONFIG_FILE.write_text('claude_permission_mode = "plan"\n', encoding="utf-8")
+    assert config.claude_permission_mode() == "plan"
+    assert config.claude_permission_mode("bypassPermissions") == "bypassPermissions"
+    assert config.claude_permission_mode("manual") == "manual"
+    with pytest.raises(config.ConfigError):
+        config.claude_permission_mode("yolo")
+    config.CONFIG_FILE.write_text('claude_permission_mode = "nope"\n', encoding="utf-8")
+    with pytest.raises(config.ConfigError):
+        config.claude_permission_mode()
+
+
+def test_bypass_mode_with_bare_prompt_keeps_the_bypass_flag():
+    assert agents.agent_args("claude", ["fix the bug"], claude_mode="bypassPermissions") == \
+        ["--dangerously-skip-permissions", "fix the bug"]
+    assert agents.agent_args("claude", ["--continue"], claude_mode="bypassPermissions") == ["--continue"]
+    assert agents.agent_args("claude", [], claude_mode="bypassPermissions") == []
+    args = agents.agent_args("claude", ["fix the bug"], claude_mode="auto")
+    assert args[0] == "--settings" and args[-1] == "fix the bug"
+
+
+def test_launch_passes_permission_mode_to_sbx_run(world):
+    cli.launch(world.project, [], permission_mode="plan")
+    name = world.creates()[-1][world.creates()[-1].index("--name") + 1]
+    assert world.attached[-1] == ["run", "--name", name, "--", "--settings", agents.claude_mode_settings("plan")]
+
+
+def test_bad_permission_mode_fails_before_creating(world):
+    with pytest.raises(config.ConfigError):
+        cli.launch(world.project, [], permission_mode="yolo")
+    assert not world.creates()
