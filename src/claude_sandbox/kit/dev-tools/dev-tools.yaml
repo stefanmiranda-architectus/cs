@@ -1,0 +1,46 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: mixin
+displayName: Python and TypeScript development tools
+version: "1.0.0"
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      install:
+        allow:
+          # apt (the DHI base image's sources use http://), pip, npm, AWS CLI
+          - deb.debian.org
+          - security.debian.org
+          - dhi.io
+          - pypi.org
+          - files.pythonhosted.org
+          - registry.npmjs.org
+          - awscli.amazonaws.com
+      runtime:
+        allow:
+          # Python / TypeScript dependencies
+          - pypi.org:443
+          - files.pythonhosted.org:443
+          - registry.npmjs.org:443
+
+          # Docker Hub image pulls (docker compose inside the sandbox)
+          - registry-1.docker.io:443
+          - auth.docker.io:443
+          - production.cloudflare.docker.com:443
+          - production.cloudfront.docker.com:443
+
+          # GitHub
+          - github.com:443
+          - api.github.com:443
+
+          # Cloud authentication and management
+          - login.microsoftonline.com:443
+          - management.azure.com:443
+          - sts.amazonaws.com:443
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: /usr/local/bin/install-dev-tools
+          description: Install common development tools

@@ -1,0 +1,5 @@
+* text=auto
+# Files that run or are read inside the Linux sandbox must keep LF line endings,
+# even when the repo is checked out on Windows.
+*.sh text eol=lf
+src/claude_sandbox/kit/** text eol=lf
