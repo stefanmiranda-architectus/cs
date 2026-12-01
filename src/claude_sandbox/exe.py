@@ -9,7 +9,6 @@ resolved absolute path.
 from __future__ import annotations
 
 import os
-import shutil
 from pathlib import Path
 
 # Windows: stop CreateProcess / cmd from searching the current directory for executables.
@@ -42,16 +41,30 @@ def search_path() -> str:
     return os.pathsep.join(keep)
 
 
+def _candidates(name: str) -> list[str]:
+    if os.name != "nt":
+        return [name]
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
+    if any(name.lower().endswith(e.lower()) for e in exts):
+        return [name]
+    return [name + e for e in exts]
+
+
+def _search(name: str) -> str | None:
+    # Our own PATH walk instead of shutil.which: before Python 3.12, which() on Windows
+    # always looks in the current directory first, even with an explicit path=.
+    for d in search_path().split(os.pathsep):
+        for cand in _candidates(name):
+            p = os.path.join(d, cand)
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
+    return None
+
+
 def find(name: str) -> str | None:
     """Absolute path of `name`, or None. Resolved once per process."""
     if name not in _cache:
-        found = shutil.which(name, path=search_path())
-        if found:
-            try:
-                if _norm(str(Path(found).parent)) == _norm(os.getcwd()):
-                    found = None  # found through the current directory: not trusted
-            except OSError:
-                pass
+        found = _search(name)
         _cache[name] = str(Path(found).absolute()) if found else None
     return _cache[name]
 
