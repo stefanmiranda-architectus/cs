@@ -6,27 +6,40 @@ import hashlib
 import json
 import os
 import re
-import shutil
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+from . import config, exe
 
 
 class SbxError(RuntimeError):
     pass
 
 
-def require() -> str:
-    path = shutil.which("sbx")
-    if not path:
-        raise SbxError("'sbx' (Docker Sandboxes CLI) not found on PATH")
+def check_executable(path: str, windows: bool | None = None) -> str:
+    """Refuse an sbx that would run through cmd.exe (.cmd/.bat shims): Python would hand
+    our arguments to cmd.exe, which mangles/interprets them."""
+    nt = os.name == "nt" if windows is None else windows
+    if nt and path.lower().endswith((".cmd", ".bat")):
+        raise SbxError(f"{path} is a .cmd/.bat script; cs needs the real sbx.exe (arguments would pass through "
+                       "cmd.exe). Put sbx.exe ahead of it on PATH.")
     return path
 
 
-def run(*args: str, capture: bool = False, check: bool = True) -> subprocess.CompletedProcess:
-    require()
-    proc = subprocess.run(["sbx", *args], text=True, capture_output=capture)
+def require() -> str:
+    path = exe.find("sbx")
+    if not path:
+        raise SbxError("'sbx' (Docker Sandboxes CLI) not found on PATH")
+    return check_executable(path)
+
+
+def run(*args: str, capture: bool = False, check: bool = True, input_: str | None = None) -> subprocess.CompletedProcess:
+    sbx_exe = require()
+    proc = subprocess.run([sbx_exe, *args], text=True, encoding="utf-8", errors="replace",
+                          capture_output=capture, input=input_)
     if check and proc.returncode != 0:
         msg = (proc.stderr or proc.stdout or "").strip() if capture else ""
         raise SbxError(f"sbx {' '.join(args)} failed" + (f": {msg}" if msg else ""))
@@ -43,18 +56,20 @@ def run_json(*args: str):
 
 def exec_(*args: str) -> None:
     """Hand the terminal to sbx (for interactive sessions)."""
-    exe = require()
+    sbx_exe = require()
     sys.stdout.flush()
     sys.stderr.flush()
     if os.name == "nt":
         # os.exec* on Windows spawns a child and exits, which breaks the interactive
-        # console and Ctrl+C; run sbx as a child and pass its exit code through.
+        # console. Run sbx as a child, ignore Ctrl+C in this parent so it reaches
+        # sbx/claude instead of killing the session, and pass the exit code through.
+        old = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
-            rc = subprocess.run([exe, *args]).returncode
-        except KeyboardInterrupt:
-            rc = 130
+            rc = subprocess.call([sbx_exe, *args])
+        finally:
+            signal.signal(signal.SIGINT, old)
         sys.exit(rc)
-    os.execvp(exe, [exe, *args])
+    os.execv(sbx_exe, [sbx_exe, *args])
 
 
 @dataclass
@@ -84,18 +99,28 @@ def _same_path(a: str, b: Path) -> bool:
         return False
 
 
-def name_for(path: Path) -> str:
-    """Sandbox name for a project directory: reuse one already bound to this
-    path, else claude-<dirname>, with a hash suffix if that name is taken."""
-    path = path.resolve()
-    boxes = list_sandboxes()
-    for s in boxes:
-        if any(_same_path(w, path) for w in s.workspaces[:1]):
-            return s.name
+def _slug_name(path: Path) -> str:
     slug = re.sub(r"[^a-z0-9-]+", "-", path.name.lower()).strip("-")[:40] or "project"
-    name = f"claude-{slug}"
-    if any(s.name == name for s in boxes) or slug == "project":
-        name += "-" + hashlib.sha256(str(path).encode()).hexdigest()[:6]
+    return f"claude-{slug}", slug
+
+
+def name_for(path: Path) -> str:
+    """Sandbox name for a project directory: the one cs recorded for it, else one already
+    bound to the project or its clean copy, else claude-<dirname> (with a hash suffix if
+    that name is taken)."""
+    path = path.resolve()
+    rec = config.record_for_project(path)
+    if rec:
+        return rec[0]
+    boxes = list_sandboxes()
+    copy = config.copy_path(path)
+    for s in boxes:
+        if any(_same_path(w, path) or _same_path(w, copy) for w in s.workspaces[:1]):
+            return s.name
+    name, slug = _slug_name(path)
+    taken = {s.name for s in boxes} | set(config.load_state()["sandboxes"])
+    if name in taken or slug == "project":
+        name += "-" + hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:6]
     return name
 
 
@@ -139,6 +164,35 @@ def allow(host: str, sandbox: str | None = None) -> None:
     """Add one allow rule per host (so it can later be removed on its own)."""
     args = ["policy", "allow", "network"] + (["--sandbox", sandbox] if sandbox else []) + ["--", host]
     run(*args, capture=True)
+
+
+def has_deny(host: str, sandbox: str, methods: str = "POST,PUT,PATCH,DELETE") -> bool:
+    """Is there a sandbox-scoped deny rule for (at least) these methods on host?"""
+    scope = f"sandbox:{sandbox}"
+    wanted = set(methods.split(","))
+    data = run_json("policy", "ls", sandbox) or {}
+    for r in data.get("rules", []) if isinstance(data, dict) else []:
+        # method-restricted rules are listed with resource_type "http"
+        if (r.get("decision") == "deny" and r.get("scope") == scope and host in (r.get("resources") or [])
+                and wanted <= set(r.get("methods") or [])):
+            return True
+    return False
+
+
+def deny_methods(host: str, sandbox: str, methods: str = "POST,PUT,PATCH,DELETE") -> bool:
+    """Sandbox-scoped deny for the given HTTP methods on host (deny beats allow). Returns
+    True if a rule was added, False if it was already there. Raises SbxError unless the rule
+    is verifiably in place afterwards."""
+    if has_deny(host, sandbox, methods):
+        return False
+    try:
+        run("policy", "deny", "network", "--sandbox", sandbox, "--method", methods, "--", host, capture=True)
+    except SbxError as e:
+        if "already" not in str(e).lower() and "exists" not in str(e).lower():
+            raise
+    if not has_deny(host, sandbox, methods):
+        raise SbxError(f"the deny rule for {host} is not listed by `sbx policy ls {sandbox}` after adding it")
+    return True
 
 
 def disallow(host: str, sandbox: str | None = None) -> None:

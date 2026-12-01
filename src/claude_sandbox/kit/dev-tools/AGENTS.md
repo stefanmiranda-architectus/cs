@@ -1,24 +1,29 @@
 # Sandbox environment
 
-You are running inside a Docker Sandbox (sbx). The sandbox is the security
-boundary: it is disposable, network egress is allowlisted, and you have no
-access to the developer's machine beyond what is described here.
+You are a coding agent (Claude Code or GitHub Copilot CLI) running inside a Docker
+Sandbox (sbx); "you" below means you. The sandbox is the security boundary: it is
+disposable, network egress is allowlisted, and you have no access to the developer's
+machine beyond what is described here. The developer drives it with the `cs` command
+on their host; you cannot run `cs` yourself, but you can tell them which `cs` command
+to run.
 
 ## Your repository is a clone
-- You work on a private clone of the developer's repo. Their local copy is
-  mounted read-only at `/run/sandbox/source`: it is the `host` remote, or
-  `origin` if the repo has no other remote. You cannot push to it.
-- You only see what the developer has committed. If they mention new local
-  changes, `git fetch host` (or `origin`) and merge or rebase.
+- You work on a private clone of the developer's repo. Their **committed** work is
+  the `host` remote (`/run/sandbox/source`, read-only; `cs` syncs it on every launch).
+  You cannot push to it, and it never contains their uncommitted or gitignored files.
+- `origin` is the developer's GitHub repo if it has one (otherwise it is also the
+  source). If they mention new commits, `git fetch host` and merge or rebase.
+  The developer brings your commits to their machine with `cs fetch`.
 - Uncommitted work is lost when the sandbox is removed, so commit regularly.
 
 ## Git and GitHub workflow
 - Work on a feature branch; never commit to or push `main`/`master`. Name it the
   way the repo's existing branches are named (check `git branch -r`), e.g.
-  `feature/<topic>` or `fix/<topic>`. Don't prefix branch names with `claude`.
-- If `origin` is a GitHub repo and a token is configured, push your branch with
-  `git push -u origin <branch>` and open a pull request with `gh pr create`
-  (write a title and body: what changed, why, how you tested it). Never merge PRs.
+  `feature/<topic>` or `fix/<topic>`. Don't prefix branch names with the name of your tool.
+- Pushing: if `origin` is a GitHub repo and a token is configured, push your feature
+  branch with `git push -u origin <branch>` and open a pull request with `gh pr create`
+  (write a title and body: what changed, why, how you tested it).
+  Never push `main`/`master`, never force-push, never merge (PRs or branches).
 - Authentication is handled for you: GitHub URLs use HTTPS, and `GH_TOKEN` holds
   a placeholder that the sandbox proxy swaps for the real, repo-scoped token.
   Don't print it, don't try to obtain the real token, don't use other credentials.
@@ -33,11 +38,12 @@ access to the developer's machine beyond what is described here.
 - Docker and Docker Compose: a private engine inside this sandbox. The developer
   usually starts the project's services with `cs up`; you may also run
   `docker compose up -d` / `down` yourself when a task needs them. Services are
-  reached on `localhost`. Docker Hub pulls are allowed.
+  reached on `localhost`. Docker Hub pulls are allowed, but registries
+  (Docker Hub, npm) are download-only: pushes and publishes are blocked.
 
 ## Network
 Outbound network is deny-by-default. Allowed: PyPI, npm registry, GitHub,
-Anthropic, and AWS/Azure auth endpoints, plus any per-project hosts the
+your own model API endpoint, and AWS/Azure auth endpoints, plus any per-project hosts the
 developer added. If a request is blocked, tell the developer which host is
 needed and why (they can run `cs domain add <host>`). Never try to work around
 the policy, and never ask for broad wildcards.
@@ -49,4 +55,4 @@ the policy, and never ask for broad wildcards.
   Some environment variables hold placeholders that the proxy swaps for real values;
   use them normally, but never try to recover the real values.
 - Do not run `terraform plan/apply/destroy`, force-push, delete branches, or merge PRs.
-- Leave pushing to shared remotes and merging to the developer.
+- Merging is the developer's job. Never push `main`/`master`.

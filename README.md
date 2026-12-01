@@ -1,6 +1,6 @@
 # claude-sandbox (`cs`)
 
-Run Claude Code in a [Docker Sandbox](https://docs.docker.com/ai/sandboxes/) (`sbx`),
+Run a coding agent (Claude Code or GitHub Copilot CLI) in a [Docker Sandbox](https://docs.docker.com/ai/sandboxes/) (`sbx`),
 one sandbox per project, with a default dev-tools kit and per-project network allowlists.
 
 ## Install
@@ -18,18 +18,24 @@ uv tool install --editable $HOME\workspace\claude-dev-sandbox
 cs doctor
 ```
 
-Requires the `sbx` CLI (Docker Sandboxes, signed in), git with `user.name`/`user.email`
-set, and `uv`. The secret scan uses `gitleaks` if it's on your PATH, otherwise Docker
-(`ghcr.io/gitleaks/gitleaks`). Config lives in `%APPDATA%\claude-sandbox` on Windows.
+Requires the `sbx` CLI (Docker Sandboxes, signed in, and a login for your agent: see
+[Choosing the agent](#choosing-the-agent)), git with `user.name`/`user.email` set, and `uv`.
+`cs` resolves `git`, `sbx`, `docker` and `gitleaks` once to absolute paths using a `PATH` without
+`.`, empty or relative entries and without the current directory (so a planted `git.exe` in a project
+can't run), and on Windows it needs the real `sbx.exe`: a `.cmd`/`.bat` shim is refused. The secret scan uses a recent `gitleaks` if it's on your PATH, otherwise Docker
+(the digest-pinned `ghcr.io/gitleaks/gitleaks:v8.28.0` image, pulled on first use). Config lives in
+`%APPDATA%\claude-sandbox` on Windows; clean repo copies live under the cache dir (see below).
 
 ## Usage
 
 ```bash
 cs new billing-api                          # ~/workspace/billing-api, git init + first commit, start sandbox
 cs new billing-api --clone <git-url>        # clone on the host instead
-cd ~/workspace/existing-repo && cs          # existing repo: start or re-attach its sandbox
-cs open ~/some/repo -- --continue           # a given path; args after -- go to claude
+cd ~/workspace/existing-repo && cs          # existing repo: start or re-attach its sandbox (`cs .` works too)
+cs ~/some/repo                              # same as `cs open ~/some/repo`
+cs open ~/some/repo -- --continue           # a given path; args after -- go to the agent
 cs open -d .                                # create/prepare without attaching
+cs open --agent copilot .                   # new sandbox with GitHub Copilot CLI instead of Claude Code
 
 cs up [service...]                          # start the project's docker compose services in the sandbox
 cs down [-v]                                # stop them (-v also deletes their data)
@@ -39,36 +45,104 @@ cs scan [--files]                           # look for secrets in git history (w
 cs secrets import .env                      # per variable: broker / dev value / pass / skip
 cs secrets ls | cs secrets rm KEY
 
-cs token                                    # let Claude push branches + open PRs (repo-scoped token)
+cs token                                    # let the agent push branches + open PRs (repo-scoped token)
 cs token --rm                               # take that ability away again
+cs sync                                     # push your latest commits to the agent's clone, without attaching
 cs fetch                                    # bring the agent's commits over (sandbox-<name>/* branches)
 cs domain add api.stripe.com                # allow for this project (applied immediately)
 cs domain add internal.example.com --all    # allow for every sandbox
+cs domain add 192.168.1.5 --private         # LAN / loopback / link-local addresses need --private
 cs domain rm api.stripe.com
 cs domain ls                                # rules for this project, with where each comes from
 cs blocked                                  # recent network log for this project
 
 cs ls | cs stop | cs rm | cs rebuild        # lifecycle (default: current dir); rm/rebuild fetch commits first
+cs rebuild --agent copilot                  # recreate with another agent (an existing sandbox keeps its agent)
+cs rm --force | cs rebuild --force          # proceed even if that fetch fails (unfetched commits are lost)
 cs config                                   # where config lives
+cs doctor                                   # sbx, git, kit, configured agent and its login
 ```
+
+`cs fetch`, `cs rm`, `cs stop` take a sandbox name or a project path. An argument without a path
+separator (and not `.`/`..`) that names an existing sandbox is that sandbox, even if a directory of the
+same name exists here; write `./name` for the directory.
+
+## Choosing the agent
+
+Two agents are supported: **claude** (Claude Code, the default) and **copilot** (GitHub Copilot CLI).
+Set `agent = "claude"` or `"copilot"` in `config.toml`, or pass `--agent` to `cs open`, `cs new` or
+`cs rebuild`. The choice is made when a sandbox is **created** and recorded in `state.json`; an existing
+sandbox keeps its agent (`cs open --agent X` on a sandbox with another agent warns and ignores it; switch with
+`cs rebuild --agent X`, which fetches its commits first). Sandboxes recorded before this feature are Claude
+sandboxes. Sandbox names stay `claude-<folder>` for both agents.
+
+**Login (one time, on the host).** The credential stays on your host; the sandbox gets a placeholder that the
+sbx proxy swaps in. Claude: `sbx secret set anthropic`. Copilot: `sbx secret set copilot` (a GitHub
+token with Copilot access). `cs doctor` reports the configured agent and whether that secret exists.
+
+| | Claude Code | GitHub Copilot CLI |
+|---|---|---|
+| Guardrails | `managed-settings.json` deny rules (patterns such as `git push *--force*`, `gh pr merge *`) | `--deny-tool` flags that `cs` adds to every `sbx run`: `terraform plan/apply/destroy`, `gh secret/release/api/auth`, `env`, `printenv`, and read/write of `.env*`, `*.pem`, `*.key`, `*.tfstate`, `secrets/**`, `~/.aws`, `~/.azure`, `~/.ssh` |
+| Granularity | full command patterns | a shell rule matches the command and its **first** subcommand only: `git push --force`, `git push main`, `gh pr merge` can't be singled out without also blocking `git push` / `gh pr create`. Rely on **branch protection on GitHub** for those |
+| Instructions | `/etc/claude-code/CLAUDE.md` (read automatically) | `/etc/cs-agent/AGENTS.md`, found through `COPILOT_CUSTOM_INSTRUCTIONS_DIRS=/etc/cs-agent` (set at creation and on every `sbx run`) |
+| Commit attribution | disabled by managed settings | `copilot config includeCoAuthoredBy false`, run once after creation |
+| Network | Anthropic + kit rules | `*.githubcopilot.com`, `copilot.github.com`, `github.com`, `api.github.com` ... (the copilot kit's rules) + kit rules |
+| Runs as | `claude` (permission prompts off) | `copilot --yolo` (prompts off; `--deny-tool` still wins) |
+
+Both agents use the same kit, clone mode, `cs token`, `cs fetch`, domain lists and registry denies. In a
+Copilot sandbox `GH_TOKEN` and `COPILOT_GITHUB_TOKEN` both hold the placeholder `proxy-managed`, and `cs token`
+(which stores a sandbox-scoped `github` secret) leaves `GH_TOKEN` as it was; the real values are injected by the
+proxy. As with Claude, the guardrails are accident protection, not enforcement.
 
 ## How it works
 
-**Clone mode (default).** The sandbox gets its own clone of your repo; your folder is
-mounted **read-only** inside it. The agent commits on a branch inside the
-sandbox and you pull its work with `cs fetch` (git remote `sandbox-<name>`), then review
-and merge as you would a colleague's branch. Consequences:
+**Clone mode (default).** The sandbox gets its own git clone of your repo, made from a
+**clean copy** that `cs` keeps for you, not from your folder. `sbx create --clone` mounts
+its source folder read-only inside the sandbox *in full*, untracked and gitignored files
+included (`.env`, `.git/config` ...) and its whole object store. So `cs` clones your project into its cache dir with
+`git clone --no-local --no-checkout` (git data only, no working tree; **reachable objects only**: `--local`
+would copy every object, including ones from `git stash -u`, add-then-reset blobs and amended-away commits) and
+creates the sandbox from that. After each sync, objects no branch or tag reaches (and reflogs) are pruned from
+the copy, and `refs/stash` never enters it. This is why gitignored and stashed files really never enter the sandbox: there
+is nothing but reachable history to see. The copy lives in `$CS_CACHE_DIR`, else `$XDG_CACHE_HOME`, else `%LOCALAPPDATA%`
+(Windows), else `~/.cache`, under `claude-sandbox/repos/<folder>-<path-hash>` (only absolute
+overrides are used; never inside a project or the config dir).
 
-- The agent only sees **committed** work. Commit first, then have it `git fetch host`.
-- Gitignored files (`.env`, local config) never enter the sandbox.
-- Unfetched commits are lost when the sandbox is removed; `cs rm`/`cs rebuild` fetch first,
-  and fetched branches survive under `refs/sandboxes/<name>/*`.
+On every launch `cs` syncs the copy from your project (all branches and tags, pruned; its
+HEAD follows your current branch), and for an existing sandbox it then runs `git fetch host`
+inside it: if the agent's checked-out branch has a matching `host/<branch>` and its working tree is
+clean, it is **fast-forwarded** to your commits; if you and the agent have both committed
+(diverged), nothing is changed and `cs` tells you to ask the agent to merge or rebase. `cs sync`
+does the same without attaching. The agent commits on a branch inside the sandbox and you pull its work with `cs fetch` (git
+remote `sandbox-<name>`; `cs` starts the sandbox first, since sbx removes that remote while it
+is stopped), then review and merge as you would a colleague's branch. Fetching treats the sandbox as untrusted:
+every object is verified (`transfer.fsckObjects`), submodules are never fetched, `FETCH_HEAD` isn't written, the
+`git://` protocol is allowed only for the sandbox's own git daemon, and `cs` refuses to fetch when the cache disk
+or your project's disk has less than 1 GiB free. That free-space check is the only resource limit `cs` applies:
+a sandbox can still fill its own disk or send a huge repository. `cs rm`/`cs rebuild` first **stop** the sandbox
+(ending any session), start it without a session, fetch, then remove it. A per-copy lock file keeps concurrent
+`cs` runs from racing on one copy. Consequences:
+
+- The agent only sees **committed** work. Commit, then `cs` (or `cs sync`) hands it over.
+- Unfetched commits are lost when the sandbox is removed; `cs rm`/`cs rebuild` fetch first
+  and **abort if that fails** unless you pass `--force` (even with `-y`). Fetched branches survive in your repo as
+  `refs/remotes/sandbox-<name>/*` (what `cs fetch` lists) and `refs/sandboxes/<name>/*` (verified with sbx 0.51:
+  both exist after a fetch). Removing a sandbox also deletes its copy. Branch names come from the agent, so `cs`
+  prints them escaped (anything outside `A-Za-z0-9._/-` as `\xNN`/`\uNNNN`) and shell-quotes suggested commands.
 - The project must be a git repo with at least one commit (`cs new` does this for you).
+- Git submodules and Git LFS are not handled specially.
+- Sandboxes created by older versions of `cs` (bound directly to the project folder) still work but
+  are "legacy": `cs` warns, never syncs or fetches them, and recommends `cs rebuild`.
+- All git commands `cs` runs against your project disable hooks and fsmonitor and restrict
+  protocols (`core.hooksPath`, `core.fsmonitor`, `protocol.allow`), so a hostile repo config can't run code.
+  Git commands in the copy never look for a repository above it (a parent dotfiles repo is never mistaken for
+  the copy), and a copy is only deleted when it lies strictly inside `<cache>/repos` and holds a `.git`.
 
-Inside the sandbox, `origin` is your GitHub repo (SSH URLs are rewritten to HTTPS) and
-`host` is your read-only local copy, so Claude can pick up commits you haven't pushed.
+Inside the sandbox, `host` is the copy (your committed work, `/run/sandbox/source`, read-only) and
+`origin` is your GitHub repo (SSH URLs are rewritten to HTTPS; credentials in your remote URL are
+stripped) or, without a GitHub remote, the same source.
 
-**Letting Claude push and open PRs.** Run `cs token` in the project and paste a
+**Letting the agent push and open PRs.** Run `cs token` in the project and paste a
 [fine-grained token](https://github.com/settings/personal-access-tokens/new) with:
 
 - *Repository access:* only this repository
@@ -76,24 +150,29 @@ Inside the sandbox, `origin` is your GitHub repo (SSH URLs are rewritten to HTTP
 
 The token is stored by sbx on your host, scoped to that one sandbox (deleted with it).
 The sandbox only sees a placeholder in `GH_TOKEN`; the sbx proxy swaps in the real token
-on requests to GitHub. Claude is told to push feature branches (named like the repo's existing ones) and open PRs with
+on requests to GitHub. The agent is told to push feature branches (named like the repo's existing ones) and open PRs with
 `gh pr create`, never to push `main` or merge. That is guidance, so also **protect your
 default branch on GitHub** (require a PR with review, block force pushes and deletion);
 with a repo-scoped token, that makes "open a PR" the worst it can do.
 
-`cs open --mount` bind-mounts the folder writable instead. Avoid it: the agent could then
+`cs open --mount` bind-mounts the folder writable instead (no copy, no sync, no `cs fetch` or
+`cs token`; `cs` never runs git fetch on your host for it). Avoid it: the agent could then
 plant git hooks, `.envrc`, editor tasks or package scripts that run **on your host**.
 
-**The sandbox is the security boundary.** Claude runs with permission prompts off and has
-root inside the sandbox. What protects you is the isolation: the read-only source, no
-host credentials, and deny-by-default networking. The deny rules in `managed-settings.json`
-and the guidance in the kit's `CLAUDE.md` are guardrails against accidents, not
+**The sandbox is the security boundary.** The agent runs with permission prompts off and has
+root inside the sandbox. What protects you is the isolation: the clean read-only source, no
+host credentials, and deny-by-default networking. The deny rules (`managed-settings.json` for Claude,
+`--deny-tool` for Copilot) and the guidance in the kit's `AGENTS.md` are guardrails against accidents, not
 enforcement: a determined or prompt-injected agent can bypass them (e.g. `cat .env`).
 So: **don't keep real secrets in the repo** (`.env` with production credentials etc.).
 
-**Secrets.** Before a sandbox is first created, `cs` scans the repo's git history with
-gitleaks (`scan_on_create` in `config.toml`, or `--no-scan`), including deleted files,
-since everything committed ends up in the clone. Rotate anything real it finds.
+**Secrets.** Only when a sandbox is first created does `cs` scan automatically; run `cs scan` any time
+to scan again (new commits are not rescanned on later launches). The scan covers the repo's git history (all refs,
+including deleted files, since everything committed ends up in the clone) with gitleaks
+(`scan_on_create` in `config.toml`, or `--no-scan`). Rotate anything real it finds. The scan is
+hardened: it always uses `cs`'s own config (default rules) and an empty ignore file, and ignores
+`gitleaks:allow` comments, so a repo's `.gitleaks.toml`/`.gitleaksignore` can't hide findings. If
+the scan can't run or fails, `cs` asks before creating the sandbox (default: no).
 
 Your app inside the sandbox gets its environment from `cs secrets import .env`, which
 goes through each variable:
@@ -106,40 +185,66 @@ goes through each variable:
   replacement, e.g. `postgres://postgres:postgres@localhost:5432/app` for the compose DB.
 - **pass** (plain config like `LOG_LEVEL`): passed as-is.
 
-Plain values are kept in `projects/<folder>-<hash>.env` (mode 600) and passed to each
-Claude session; brokered ones are stored by sbx. Values are never printed.
+Plain values are kept in `projects/<folder>-<hash>.env.json` (mode 600, lossless); `cs`
+generates `projects/<folder>-<hash>.env` (docker env-file format, literal `KEY=VALUE`) from it and
+passes that to each agent session; brokered ones are stored by sbx. Values are never printed.
+Variables whose names would break the sandbox or hijack its credentials (`GH_TOKEN`,
+`ANTHROPIC_*`, proxy and CA settings, `PATH`, `GIT_*`, ...) are refused. Broker hosts must be exact
+DNS hostnames (no wildcards, IPs, CIDR ranges or ports). Multi-line values and PEM blocks in a `.env` are skipped. **On Windows** there is
+no mode 600: the file's privacy relies on your user profile's ACLs.
 
 **Docker Compose.** Each sandbox has its own Docker engine. `cs up` starts the project's
 committed compose file inside the sandbox (nothing starts automatically), reached on
 `localhost` from inside, as on your machine. `cs ports` publishes a port to your host.
-Data in volumes survives `cs stop`, not `cs rm`/`cs rebuild`. Claude can also run
-`docker compose` itself. Docker Hub pulls are allowed; other registries need
-`cs domain add`.
+Data in volumes survives `cs stop`, not `cs rm`/`cs rebuild`. The agent can also run
+`docker compose` itself (compose finds the committed compose file inside the sandbox). Docker Hub
+pulls are allowed; other registries need `cs domain add`.
 
-**Network.** Egress is deny-by-default. The base claude kit and the dev-tools kit allow
-Anthropic, PyPI, npm, GitHub and AWS/Azure auth; anything else must be added with
+**Network.** Egress is deny-by-default. The base agent kit (claude or copilot) and the dev-tools kit allow
+the agent's API, PyPI, npm, GitHub and AWS/Azure auth; anything else must be added with
 `cs domain add` (or Docker Hub image pulls, which the kit allows). Every allowed host is a possible exfiltration route, so prefer exact hosts.
+Wildcards over public or shared-hosting suffixes (`*.co.uk`, `*.amazonaws.com` ...) and broad
+IP ranges (shorter than /16 for IPv4, /48 for IPv6) are refused, and so are loopback, link-local, private
+(RFC 1918, `100.64/10`, ULA) and unspecified addresses and `*.local`-style names, which reach your host or LAN,
+unless you pass `--private` to `cs domain add`.
 
-Sandboxes are named `claude-<folder>` (a hash suffix is added on collisions). `cs`
-reuses an existing sandbox bound to the same path. It refuses to sandbox `/`, your home
-directory (or any parent of it) and anything containing its config directory.
+**Registries are download-only.** For every sandbox `cs` adds deny rules for `POST`, `PUT`, `PATCH`
+and `DELETE` on `registry-1.docker.io` and `registry.npmjs.org`: pulls and `npm install` work,
+publishing doesn't. Note that `npm audit` uses POST and is blocked too. This **fails closed**: if a deny
+can't be applied and verified (it must show up in `sbx policy ls`), `cs` stops before the agent starts, says what
+failed and to retry with `cs open`.
+
+Sandboxes are named `claude-<folder>` (a hash suffix is added on collisions). `cs` records each
+sandbox (project, mode, copy, agent) in `state.json` and reuses it for the same path. `state.json` and the
+`.env.json` files are written atomically (temp file + rename) with a `.bak` of the previous version; state
+changes are serialised by a lock file. If one of them can't be parsed, `cs` prints an error and refuses to
+overwrite it (fix or remove the file). Records whose `copy` is outside `<cache>/repos` or whose `mode` is unknown
+are treated as legacy sandboxes, with a warning. It refuses to
+sandbox a filesystem root, your home directory (or any parent of it), anything containing its
+config directory, and paths containing newlines.
+
+**Limitations.** Submodules and LFS aren't handled specially. The kit installs the AWS CLI from a
+download that isn't signature-verified.
 
 ## Configuration (`~/.config/claude-sandbox/`, or `$CS_CONFIG_DIR`)
 
 | File | Purpose |
 |---|---|
-| `config.toml` | `workspace = "~/workspace"`: where `cs new` creates projects |
+| `config.toml` | `workspace = "~/workspace"`: where `cs new` creates projects; `agent = "claude"` or `"copilot"` for new sandboxes |
 | `baseline-domains.txt` | Domains allowed for every sandbox (global sbx rules) |
 | `projects/<folder>-<hash>.txt` | Domains for one project, keyed by its full path |
-| `projects/<folder>-<hash>.env` | Plain/dev env values for one project (mode 600) |
-| `state.json` | Which rules `cs` applied, so removals can be revoked |
+| `projects/<folder>-<hash>.env.json` | Plain/dev env values for one project (mode 600; Windows: profile ACLs) |
+| `projects/<folder>-<hash>.env` | Generated from the JSON for `sbx run --env-file` |
+| `state.json` | `rules`: which rules `cs` applied (so removals can be revoked); `sandboxes`: project, mode, copy and agent per sandbox (`.bak` = previous version) |
 
 `config.toml` also has `scan_on_create = true`. `$CS_CONFIG_DIR` (absolute) overrides
-the location.
+the location; `$CS_CACHE_DIR` (absolute) overrides the cache base (copies go to
+`$CS_CACHE_DIR/claude-sandbox/repos/`).
 
 These live outside every project, so the agent can't change its own allowlist. You can
 edit the domain files by hand: on the next `cs` launch, new entries are allowed and
-removed entries are revoked. Rules you added directly with `sbx policy` are left alone.
+removed entries are revoked (invalid lines are skipped with a warning). Rules you added directly
+with `sbx policy` are left alone, even if the same host is also listed.
 
 ## The kit (`src/claude_sandbox/kit/dev-tools/`)
 
@@ -149,9 +254,9 @@ Every sandbox is created with this sbx mixin:
 |---|---|
 | `dev-tools.yaml` | Kit manifest: network allowlist (install/runtime) and install hook |
 | `dev-tools.dockerfile` | Files layered into the image (careful with `COPY --chmod`; see comment) |
-| `install.sh` | Python, uv, Node + TypeScript, AWS CLI v2, Azure CLI (LF line endings) |
-| `managed-settings.json` | Claude Code managed settings: guardrail deny rules |
-| `CLAUDE.md` | Managed CLAUDE.md describing the sandbox and workflow to Claude |
+| `install.sh` | Python, uv, Node + TypeScript, AWS CLI v2, Azure CLI (LF line endings); finally hands root-created files in `/home/agent` (e.g. `~/.cache`, which Copilot needs) to the agent user |
+| `managed-settings.json` | Claude Code managed settings: guardrail deny rules (Claude only; harmless for Copilot) |
+| `AGENTS.md` | Agent-neutral instructions describing the sandbox and workflow; copied to `/etc/claude-code/CLAUDE.md` (Claude) and `/etc/cs-agent/AGENTS.md` (Copilot) |
 
 After changing the kit, run `cs rebuild` in a project to recreate its sandbox.
 
@@ -161,5 +266,5 @@ After changing the kit, run `cs rebuild` in a project to recreate its sandbox.
 uv run --group dev pytest -q
 ```
 
-CI (`.github/workflows/ci.yml`) runs the tests on Ubuntu and Windows. They cover the
+CI (`.github/workflows/ci.yml`, actions pinned by SHA, `uv run --locked`) runs the tests on Ubuntu and Windows. They cover the
 parts that don't need `sbx`; sandbox behaviour is tested by hand.

@@ -8,5 +8,12 @@ FROM scratch
 # kit is built from a Windows checkout (no exec bits on the filesystem).
 COPY --chmod=0755 install.sh /usr/local/bin/install-dev-tools
 
-# No --chmod: /etc/claude-code must stay 0755 and these files are readable as-is.
-COPY managed-settings.json CLAUDE.md /etc/claude-code/
+# No --chmod on the next three: /etc/claude-code and /etc/cs-agent must stay 0755 and the files
+# are readable as-is.
+# Claude Code reads /etc/claude-code/CLAUDE.md (and managed-settings.json, which only Claude uses).
+COPY managed-settings.json /etc/claude-code/
+COPY AGENTS.md /etc/claude-code/CLAUDE.md
+# GitHub Copilot CLI loads AGENTS.md from the directories in COPILOT_CUSTOM_INSTRUCTIONS_DIRS,
+# which cs sets to /etc/cs-agent. (Not ~/.copilot: a COPY into the agent's home could create
+# it with the wrong owner or mode.)
+COPY AGENTS.md /etc/cs-agent/AGENTS.md

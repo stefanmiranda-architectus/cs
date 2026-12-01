@@ -124,5 +124,14 @@ tsc --version
 aws --version
 az version
 
+# This hook runs as root with HOME=/home/agent, so apt/npm/az/etc. leave root-owned
+# ~/.cache, ~/.npm, ~/.azure behind. Hand them to the agent user: GitHub Copilot CLI
+# (and anything else running as the agent) can't write to ~/.cache otherwise.
+if id agent >/dev/null 2>&1 && [ -d /home/agent ]; then
+  # (skip .claude/.copilot: their kits own them and parts are read-only mounts)
+  find /home/agent -xdev -user root -not -path '/home/agent/.claude*' -not -path '/home/agent/.copilot*' \
+    -exec chown -h agent:agent {} + || echo "warning: could not hand all of /home/agent to the agent user" >&2
+fi
+
 echo ""
 echo "Development environment ready."

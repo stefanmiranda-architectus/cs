@@ -1,3 +1,5 @@
+import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -5,6 +7,7 @@ import typer
 from typer.testing import CliRunner
 
 from claude_sandbox import cli, config, sbx
+from claude_sandbox import scan as scanner
 
 runner = CliRunner()
 
@@ -12,7 +15,7 @@ runner = CliRunner()
 @pytest.fixture
 def launches(monkeypatch):
     calls = []
-    monkeypatch.setattr(cli, "launch", lambda p, a, attach=True, mount=False, scan=True: calls.append((p, a, attach, mount, scan)))
+    monkeypatch.setattr(cli, "launch", lambda p, a, attach=True, mount=False, scan=True, agent=None, dry_run=False: calls.append((p, a, attach, mount, scan)))
     return calls
 
 
@@ -33,9 +36,14 @@ def test_open_argument_parsing(launches, tmp_path, monkeypatch):
 
 
 def test_refuses_home_root_and_config(cfg):
-    for p in (Path.home(), Path(Path.home().anchor), cfg, cfg.parent):
+    for p in (Path.home(), Path(Path.home().anchor), Path(cfg.anchor), cfg, cfg.parent):
         with pytest.raises(typer.Exit):
             cli.check_project_path(p)
+
+
+def test_refuses_newline_paths(cfg, tmp_path):
+    with pytest.raises(typer.Exit):
+        cli.check_project_path(tmp_path / "a\nb")
 
 
 def test_accepts_normal_project(cfg, tmp_path):
@@ -88,4 +96,132 @@ def test_reconcile_adds_and_revokes_only_its_own(cfg, monkeypatch):
     cli.reconcile("sandbox:box", ["b.example.com"])
     assert fake.live == {"manual.example.com", "b.example.com"}  # manual rule untouched
     assert ("rm", "a.example.com", "box") in fake.log
-    assert config.load_state()["sandbox:box"] == ["b.example.com"]
+    assert config.load_state()["rules"]["sandbox:box"] == ["b.example.com"]
+
+
+def _patch_fake(monkeypatch, fake):
+    for attr in ("allowed_in_scope", "allow", "disallow"):
+        monkeypatch.setattr(sbx, attr, getattr(fake, attr))
+
+
+def test_reconcile_manual_and_desired_then_unlisted(cfg, monkeypatch):
+    fake = FakeSbx(live={"both.example.com"})  # allowed by hand, and also listed
+    _patch_fake(monkeypatch, fake)
+    cli.reconcile("sandbox:box", ["both.example.com"])
+    assert fake.log == []  # nothing added: it was already live
+    assert config.load_state()["rules"].get("sandbox:box", []) == []  # and not recorded as ours
+    cli.reconcile("sandbox:box", [])
+    assert fake.live == {"both.example.com"}  # manual rule untouched
+    assert not any(op == "rm" for op, *_ in fake.log)
+
+
+def test_reconcile_keeps_recorded_and_saves_progress(cfg, monkeypatch):
+    fake = FakeSbx()
+    _patch_fake(monkeypatch, fake)
+    cli.reconcile("sandbox:box", ["a.example.com"])
+    cli.reconcile("sandbox:box", ["a.example.com", "b.example.com"])
+    assert config.load_state()["rules"]["sandbox:box"] == ["a.example.com", "b.example.com"]
+
+    def boom(host, sandbox=None):
+        raise sbx.SbxError("nope")
+    monkeypatch.setattr(sbx, "disallow", boom)
+    with pytest.raises(sbx.SbxError):
+        cli.reconcile("sandbox:box", [])
+    assert config.load_state()["rules"]["sandbox:box"] == ["a.example.com", "b.example.com"]  # still tracked
+
+
+def test_state_migration_from_flat_format(cfg):
+    config.STATE_FILE.write_text(json.dumps({"global": ["a.example.com"], "sandbox:x": ["b.example.com"]}),
+                                 encoding="utf-8")
+    st = config.load_state()
+    assert st == {"rules": {"global": ["a.example.com"], "sandbox:x": ["b.example.com"]}, "sandboxes": {}}
+    config.record_sandbox("claude-x", cfg, "clone", config.repos_dir() / "copy")
+    assert config.load_state()["rules"]["global"] == ["a.example.com"]
+    assert config.sandbox_record("claude-x")["mode"] == "clone"
+    config.forget_sandbox("claude-x")
+    assert config.sandbox_record("claude-x") is None
+
+
+def test_name_for_uses_record_first(cfg, tmp_path, monkeypatch):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    config.record_sandbox("claude-custom", proj, "mount", None)
+    monkeypatch.setattr(sbx, "list_sandboxes", lambda: [])
+    assert sbx.name_for(proj) == "claude-custom"
+    other = tmp_path / "other"
+    other.mkdir()
+    assert sbx.name_for(other) == "claude-other"
+
+
+def test_dot_routes_to_open(launches, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "sub").mkdir()
+    r = runner.invoke(cli.app, ["."])
+    assert r.exit_code == 0, r.output
+    r = runner.invoke(cli.app, ["sub", "--", "--continue"])
+    assert r.exit_code == 0, r.output
+    assert [(str(p), a) for p, a, *_ in launches] == [(".", []), ("sub", ["--continue"])]
+    r = runner.invoke(cli.app, ["nonexistent-dir"])
+    assert r.exit_code != 0 and len(launches) == 2
+
+
+@pytest.mark.parametrize("spec,expected", [
+    ("8000", "8000:8000"), ("5433:5432", "5433:5432"), ("53/udp", "53:53/udp"), ("65535", "65535:65535"),
+])
+def test_port_spec_ok(spec, expected):
+    assert cli.parse_port_spec(spec) == expected
+
+
+@pytest.mark.parametrize("spec", ["0", "65536", "99999", "80:0", "a", "80/xyz", "", "1:2:3", "-1"])
+def test_port_spec_rejects(spec):
+    with pytest.raises(ValueError):
+        cli.parse_port_spec(spec)
+
+
+def test_service_names():
+    assert cli.validate_services(["web", "db-1", "a_b.c"]) == ["web", "db-1", "a_b.c"]
+    for bad in ("-d", "--build", "a b", "a;b", "", ".x"):
+        with pytest.raises(ValueError):
+            cli.validate_services([bad])
+
+
+def test_resolve_project(cfg, tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "sub" / "deep").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    assert cli.resolve_project(repo / "sub" / "deep") == repo.resolve()
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert cli.resolve_project(plain) == plain.resolve()  # allowed (mount mode)
+    with pytest.raises(typer.Exit):
+        cli.resolve_project(plain, require_repo=True)
+    with pytest.raises(typer.Exit):
+        cli.resolve_project(tmp_path / "missing")
+
+
+def test_fast_forward_report(capsys):
+    cli.report_fast_forward("diverged main")
+    assert "merge or rebase" in capsys.readouterr().err
+    cli.report_fast_forward("ff main")
+    assert "fast-forwarded" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("answer,aborts", [(False, True), (True, False)])
+def test_scan_failure_asks_before_creating(cfg, tmp_path, monkeypatch, answer, aborts):
+    def boom(*a, **k):
+        raise scanner.ScannerUnavailable("no docker")
+    monkeypatch.setattr(scanner, "scan", boom)
+    asked = []
+    monkeypatch.setattr(typer, "confirm", lambda *a, **k: asked.append(a) or answer)
+    if aborts:
+        with pytest.raises(typer.Exit):
+            cli.precreate_scan(tmp_path, mount=False)
+    else:
+        cli.precreate_scan(tmp_path, mount=False)
+    assert asked
+
+
+def test_scan_skipped_when_disabled(cfg, tmp_path, monkeypatch):
+    config.CONFIG_FILE.write_text("scan_on_create = false\n", encoding="utf-8")
+    monkeypatch.setattr(scanner, "scan", lambda *a, **k: pytest.fail("scan must not run"))
+    cli.precreate_scan(tmp_path, mount=False)

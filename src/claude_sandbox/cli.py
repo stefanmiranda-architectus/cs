@@ -1,30 +1,66 @@
-"""cs — run Claude Code in a Docker Sandbox, one sandbox per project."""
+"""cs — run a coding agent (Claude Code or GitHub Copilot CLI) in a Docker Sandbox, one sandbox per project."""
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
-import shutil
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import List, Optional
 
 import typer
+from typer.core import TyperGroup
 
-from . import __version__, config, sbx, scan as scanner, envsecrets as secrets
+from . import __version__, agents, config, exe, repocopy, sbx, scan as scanner, envsecrets as secrets
+from .gitutil import git, has_commits, repo_root
+
+
+class CsGroup(TyperGroup):
+    """`cs .` / `cs <dir>` work like `cs open <dir>`: an unknown first token that is an
+    existing directory is routed to the open command."""
+
+    def resolve_command(self, ctx, args):
+        if args and args[0] not in self.commands and not args[0].startswith("-"):
+            try:
+                is_dir = Path(args[0]).expanduser().is_dir()
+            except OSError:
+                is_dir = False
+            if is_dir:
+                args = ["open", *args]
+        return super().resolve_command(ctx, args)
+
+    def invoke(self, ctx):
+        try:
+            return super().invoke(ctx)
+        except (config.ConfigError, sbx.SbxError, repocopy.CopyError) as e:
+            typer.secho(f"error: {e}", fg="red", err=True)
+            raise typer.Exit(1)
+
 
 app = typer.Typer(
-    help="Run Claude Code in Docker Sandboxes (sbx), one sandbox per project.\n\n"
-         "Run `cs` with no command to start or re-attach the sandbox for the current directory.",
+    cls=CsGroup,
+    help="Run a coding agent (Claude Code or GitHub Copilot CLI) in Docker Sandboxes (sbx), one sandbox per project.\n\n"
+         "Run `cs` (or `cs .`, `cs <dir>`) to start or re-attach the sandbox for a project.",
     no_args_is_help=False,
     add_completion=True,
     rich_markup_mode=None,
+    pretty_exceptions_show_locals=False,
 )
-domain_app = typer.Typer(help="Manage network domains allowed for a project's sandbox.")
+domain_app = typer.Typer(help="Manage network domains allowed for a project's sandbox.",
+                         pretty_exceptions_show_locals=False)
 app.add_typer(domain_app, name="domain")
-secrets_app = typer.Typer(help="Manage secrets and environment variables for a project's sandbox.")
+secrets_app = typer.Typer(help="Manage secrets and environment variables for a project's sandbox.",
+                          pretty_exceptions_show_locals=False)
 app.add_typer(secrets_app, name="secrets")
 
+AGENT_OPTION = typer.Option(None, "--agent", help="Coding agent for a NEW sandbox: claude or copilot "
+                                                   "(default: `agent` in config.toml, else claude).")
 PASSTHROUGH = {"allow_extra_args": True, "ignore_unknown_options": True}
+HOST_SOURCE = "/run/sandbox/source"  # where sbx mounts the clone source (read-only) in clone mode
+DOWNLOAD_ONLY_REGISTRIES = ("registry-1.docker.io", "registry.npmjs.org")
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -40,80 +76,144 @@ def warn(msg: str) -> None:
     typer.secho(f"warning: {msg}", fg="yellow", err=True)
 
 
-# ---- git helpers ----------------------------------------------------------------
-
-def git(path: Path, *args: str, check: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(path), *args], text=True, capture_output=True, check=check)
-
-
-def repo_root(path: Path) -> Optional[Path]:
-    r = git(path, "rev-parse", "--show-toplevel")
-    return Path(r.stdout.strip()).resolve() if r.returncode == 0 else None
-
-
 def remote_name(sandbox: str) -> str:
     return f"sandbox-{sandbox}"
 
 
-def fetch_sandbox_commits(path: Path, sandbox: str) -> bool:
-    """Fetch the agent's commits from a clone-mode sandbox. Returns True if fetched."""
-    remote = remote_name(sandbox)
-    if git(path, "remote", "get-url", remote).returncode != 0:
-        return False
-    r = git(path, "fetch", "--quiet", remote)
-    if r.returncode != 0:
-        warn(f"could not fetch {remote}: {r.stderr.strip()}")
-        return False
-    return True
+_PLAIN = re.compile(r"[A-Za-z0-9._/-]+")
 
 
-# ---- path safety ----------------------------------------------------------------
+def safe_text(value: str) -> str:
+    """Printable form of agent-controlled text (branch names): anything outside
+    [A-Za-z0-9._/-] (control characters, unicode look-alikes, bidi marks) is escaped."""
+    out = []
+    for ch in value:
+        if _PLAIN.fullmatch(ch):
+            out.append(ch)
+        elif ord(ch) < 0x100:
+            out.append(f"\\x{ord(ch):02x}")
+        elif ord(ch) < 0x10000:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(f"\\U{ord(ch):08x}")
+    return "".join(out)
+
+
+def shell_quote(value: str, windows: bool | None = None) -> str:
+    """Quote for pasting into a shell: shlex.quote on POSIX, single quotes on Windows (PowerShell)."""
+    if (os.name == "nt") if windows is None else windows:
+        return "'" + value.replace("'", "''") + "'"
+    return shlex.quote(value)
+
+
+# ---- path safety and project resolution -----------------------------------------------
 
 def check_project_path(path: Path) -> Path:
     path = path.expanduser().resolve()
+    if "\n" in str(path) or "\r" in str(path):
+        die("refusing a path that contains a newline")
     if not path.is_dir():
         die(f"{path} is not a directory")
     home = Path.home().resolve()
     cfg = config.CONFIG_DIR.resolve()
-    if path in {Path("/"), home} or path in home.parents or path == cfg or path in cfg.parents or cfg in path.parents:
-        die(f"refusing to sandbox {path}: it is (or contains) your home or cs config directory")
+    if (path == Path(path.anchor) or path == home or path in home.parents
+            or path == cfg or path in cfg.parents or cfg in path.parents):
+        die(f"refusing to sandbox {path}: it is (or contains) a filesystem root, your home or the cs config directory")
     if ":" in str(path)[len(path.drive):]:
         die(f"{path} contains ':', which sbx treats as a mount separator; rename the folder")
     return path
 
 
+def resolve_project(path: Path | str, require_repo: bool = False) -> Path:
+    """Resolve a path to its repo root if it is inside a repo, otherwise to the path itself
+    (which only --mount projects may be; pass require_repo=True for clone mode)."""
+    p = Path(path).expanduser()
+    if "\n" in str(p) or "\r" in str(p):
+        die("refusing a path that contains a newline")
+    if not p.is_dir():
+        die(f"{p.resolve()} is not a directory")
+    p = p.resolve()
+    root = repo_root(p)
+    if root is not None:
+        p = root
+    elif require_repo:
+        die(f"{p} is not a git repository. Clone mode needs one:\n"
+            f"  git -C {p} init && git -C {p} add -A && git -C {p} commit -m 'Initial commit'\n"
+            f"or use `cs open --mount` to bind-mount it writable (less safe).")
+    return check_project_path(p)
+
+
+def _project(project: Path) -> tuple[Path, str]:
+    path = resolve_project(project)
+    return path, sbx.name_for(path)
+
+
 def target(name_or_path: Optional[str]) -> tuple[str, Optional[Path]]:
     """Resolve an argument (sandbox name, path, or nothing = cwd) to (sandbox, project path)."""
-    path = Path(name_or_path or ".").expanduser()
-    if path.is_dir():
-        path = path.resolve()
-        return sbx.name_for(path), path
-    if name_or_path:
+    # An argument without a path separator (and not "." / "..") that names an existing
+    # sandbox is that sandbox, even if a same-named directory is in the current folder;
+    # write ./name for the directory.
+    plain = (name_or_path and name_or_path not in {".", ".."} and not name_or_path.startswith("~")
+             and not any(sep in name_or_path for sep in ("/", "\\", os.sep, os.altsep or "/")))
+    if plain:
         box = sbx.get(name_or_path)
         if box:
+            rec = config.sandbox_record(box.name)
+            if rec:
+                return box.name, Path(rec["project"])
             return box.name, (Path(box.workspaces[0]) if box.workspaces else None)
+    if Path(name_or_path or ".").expanduser().is_dir():
+        path = resolve_project(name_or_path or ".")
+        return sbx.name_for(path), path
     die(f"'{name_or_path}' is neither a directory nor a sandbox")
+
+
+def mode_of(name: str) -> str:
+    """'clone' | 'mount' for sandboxes cs created, 'legacy' for ones it has no record of."""
+    rec = config.sandbox_record(name)
+    return rec.get("mode", "legacy") if rec else "legacy"
+
+
+def agent_of(name: str) -> str:
+    rec = config.sandbox_record(name)
+    return rec["agent"] if rec else "claude"
+
+
+def warn_legacy(name: str) -> None:
+    warn(f"{name} was created by an older version of cs and is bound directly to your project folder, "
+         "so the sandbox may see untracked files such as .env. cs won't sync or fetch it. "
+         "Run `cs rebuild` to recreate it with a clean copy (fetch its commits first: "
+         f"git fetch {remote_name(name)}).")
 
 
 # ---- network domains --------------------------------------------------------------
 
 def reconcile(scope: str, desired: list[str]) -> list[str]:
     """Make live rules in `scope` match `desired`, only touching rules cs itself added.
-    Returns hosts in `desired` that are now live. Raises SbxError on failure."""
+    Returns hosts in `desired` that are now live. Raises SbxError on failure; state is saved
+    after each change so a partial failure doesn't lose track of what was added."""
     sandbox = scope.split(":", 1)[1] if scope.startswith("sandbox:") else None
-    state = config.load_state()
-    applied = set(state.get(scope, []))
+    where = "all sandboxes" if not sandbox else sandbox
+    recorded = list(config.load_state()["rules"].get(scope, []))
     live = sbx.allowed_in_scope(scope)
+
+    def save() -> None:
+        config.set_rules(scope, rec)
+
+    rec = list(recorded)  # hosts cs added; updated and saved after every change
     for host in desired:
         if host not in live:
             sbx.allow(host, sandbox=sandbox)
-            info(f"Allowed {host} ({'all sandboxes' if not sandbox else sandbox})")
-    for host in sorted(applied - set(desired)):
+            info(f"Allowed {host} ({where})")
+            if host not in rec:
+                rec.append(host)
+            save()
+    for host in sorted(set(recorded) - set(desired)):
         if host in live:
             sbx.disallow(host, sandbox=sandbox)
-            info(f"Revoked {host} ({'all sandboxes' if not sandbox else sandbox})")
-    state[scope] = list(desired)
-    config.save_state(state)
+            info(f"Revoked {host} ({where})")
+        rec.remove(host)
+        save()
     return desired
 
 
@@ -125,21 +225,48 @@ def sync_domains(name: str, project: Path) -> None:
         warn(f"could not apply domain lists: {e}")
 
 
-# ---- launching --------------------------------------------------------------
+def ensure_registry_denies(name: str, project: Path) -> None:
+    """Registries are download-only: no uploads (POST/PUT/PATCH/DELETE) to Docker Hub or npm.
+    Fails closed: if a deny can't be applied and verified, cs stops before the agent runs."""
+    for host in DOWNLOAD_ONLY_REGISTRIES:
+        try:
+            if sbx.deny_methods(host, name):
+                info(f"Registry {host} is download-only for {name}")
+        except sbx.SbxError as e:
+            die(f"could not make {host} download-only for {name}: {e}\n"
+                "Not starting the agent: without that rule it could publish to the registry. "
+                f"Retry with `cs open {shell_quote(str(project))}`; "
+                f"inspect the rules with `sbx policy ls {name}`.")
+
+
+# ---- GitHub / sandbox git ---------------------------------------------------------------
 
 _GITHUB_URL = re.compile(
     r"^(?:https://(?:[^@/]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)"
     r"(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+_URL_USERINFO = re.compile(r"^[a-z][a-z0-9+.-]*://[^/@\s]+@", re.IGNORECASE)
+
+
+def remote_urls(path: Path) -> list[tuple[str, str]]:
+    remotes = [r for r in git(path, "remote").stdout.split() if not r.startswith("sandbox-")]
+    return [(r, git(path, "remote", "get-url", r).stdout.strip()) for r in sorted(remotes, key=lambda r: r != "origin")]
 
 
 def github_repo(path: Path) -> Optional[str]:
     """owner/repo of the project's GitHub remote (origin preferred), if any."""
-    remotes = [r for r in git(path, "remote").stdout.split() if not r.startswith("sandbox-")]
-    for remote in sorted(remotes, key=lambda r: r != "origin"):
-        m = _GITHUB_URL.match(git(path, "remote", "get-url", remote).stdout.strip())
+    for _, url in remote_urls(path):
+        m = _GITHUB_URL.match(url)
         if m:
             return m.group("repo")
     return None
+
+
+def warn_remote_credentials(path: Path) -> None:
+    for remote, url in remote_urls(path):
+        m = _URL_USERINFO.match(url)
+        if m and not url.lower().startswith("ssh://git@"):
+            warn(f"remote '{remote}' of {path} has credentials in its URL. cs strips them for the sandbox, "
+                 "but they sit in your .git/config in plain text; use a credential helper or SSH instead.")
 
 
 def has_github_token(name: str) -> bool:
@@ -149,15 +276,17 @@ def has_github_token(name: str) -> bool:
         return False
 
 
-HOST_SOURCE = "/run/sandbox/source"  # where sbx mounts the host repo (read-only) in clone mode
-
-
 def setup_sandbox_git(name: str, path: Path) -> None:
     """In a clone-mode sandbox: commit as the developer, reach GitHub over HTTPS with the
-    proxy-injected token (SSH URLs are rewritten), and add a `host` remote for the
-    developer's read-only local repo. Idempotent."""
+    proxy-injected token (SSH URLs are rewritten), `host` = the clone source (the developer's
+    committed work), `origin` = GitHub (credentials stripped) or the source. Idempotent.
+    `sbx exec` starts in the sandbox's workspace, so no host paths are passed: they don't
+    exist inside the Linux sandbox."""
     def sx(*args: str) -> bool:
         return sbx.run("exec", name, *args, capture=True, check=False).returncode == 0
+
+    def set_remote(remote: str, url: str) -> bool:
+        return sx("git", "remote", "set-url", remote, url) or sx("git", "remote", "add", remote, url)
 
     ok = True
     for key in ("user.name", "user.email"):
@@ -172,18 +301,97 @@ def setup_sandbox_git(name: str, path: Path) -> None:
     sx("git", "config", "--global", "--unset-all", rewrite)
     ok &= sx("git", "config", "--global", "--add", rewrite, "git@github.com:")
     ok &= sx("git", "config", "--global", "--add", rewrite, "ssh://git@github.com/")
-    # sbx exec starts in the sandbox's workspace (the clone), so no host path is needed
-    # here; host paths (e.g. C:\\... on Windows) don't exist inside the Linux sandbox.
-    has_origin = sx("git", "remote", "get-url", "origin")
-    if has_origin and not sx("git", "remote", "set-url", "host", HOST_SOURCE):
-        ok &= sx("git", "remote", "add", "host", HOST_SOURCE)
+    ok &= set_remote("host", HOST_SOURCE)
+    repo = github_repo(path)
+    ok &= set_remote("origin", f"https://github.com/{repo}.git" if repo else HOST_SOURCE)
     if not ok:
         warn(f"could not fully configure git inside {name}; pushing from the sandbox may not work")
-    repo = github_repo(path)
     if repo and not has_github_token(name):
-        info(f"To let Claude push branches and open PRs on {repo}, run `cs token` "
+        info(f"To let the agent push branches and open PRs on {repo}, run `cs token` "
              "(a fine-grained token scoped to that repo).")
 
+
+# Constant script run inside the sandbox (no host values interpolated): fast-forward the
+# checked-out branch to host/<branch> when that is safe. First output word = what happened.
+_FF_SCRIPT = (
+    'git fetch -q host >/dev/null 2>&1 || { echo fetch-failed; exit 0; }; '
+    'b=$(git symbolic-ref -q --short HEAD) || { echo detached; exit 0; }; '
+    'git rev-parse -q --verify "refs/remotes/host/$b" >/dev/null || { echo nobranch "$b"; exit 0; }; '
+    'if [ -n "$(git status --porcelain)" ]; then echo dirty "$b"; exit 0; fi; '
+    'if git merge-base --is-ancestor "refs/remotes/host/$b" HEAD; then echo uptodate "$b"; '
+    'elif git merge-base --is-ancestor HEAD "refs/remotes/host/$b"; then '
+    'git merge -q --ff-only "refs/remotes/host/$b" >/dev/null 2>&1 && echo ff "$b" || echo failed "$b"; '
+    'else echo diverged "$b"; fi'
+)
+
+
+def report_fast_forward(result: str) -> None:
+    word, _, branch = result.strip().partition(" ")
+    messages = {
+        "ff": ("info", f"The agent's clone fast-forwarded to your latest commits on {branch}."),
+        "uptodate": ("info", f"The agent's clone is up to date with your {branch}."),
+        "diverged": ("warn", f"Your {branch} and the agent's {branch} have diverged; nothing was changed. "
+                             f"Ask the agent to merge or rebase onto host/{branch}."),
+        "dirty": ("warn", f"The agent's clone has uncommitted changes on {branch}; not updated."),
+        "detached": ("warn", "The agent's clone is on a detached HEAD; not updated."),
+        "nobranch": ("warn", f"Your project has no branch {branch} that the agent's clone could follow; not updated."),
+        "fetch-failed": ("warn", "could not fetch your work inside the sandbox; the agent's clone was not updated."),
+        "failed": ("warn", f"could not fast-forward the agent's clone on {branch}; nothing was changed."),
+    }
+    kind, text = messages.get(word, ("warn", "could not tell whether the agent's clone is up to date."))
+    (info if kind == "info" else warn)(text)
+
+
+def sync_clone(name: str, project: Path, copy: Path) -> None:
+    """Bring the copy up to date with the project and fast-forward the agent's clone if safe."""
+    try:
+        repocopy.sync(project, copy)
+    except repocopy.CopyError as e:
+        die(str(e))
+    proc = sbx.run("exec", name, "sh", "-c", _FF_SCRIPT, capture=True, check=False)
+    lines = (proc.stdout or "").strip().splitlines()
+    report_fast_forward(lines[-1] if proc.returncode == 0 and lines else "")
+
+
+def warn_uncommitted(project: Path) -> None:
+    if git(project, "status", "--porcelain").stdout.strip():
+        warn("you have uncommitted changes; the agent only sees committed work. Once you commit them, "
+             "cs syncs them on launch (or run `cs sync`).")
+
+
+# ---- fetching the agent's commits --------------------------------------------------------
+
+class FetchError(RuntimeError):
+    pass
+
+
+def fetch_from_sandbox(name: str, restart: bool = False) -> list[str]:
+    """Fetch a clone-mode sandbox's branches into its copy and then into the project.
+    Starts the sandbox if needed (sbx removes the sandbox-<name> remote while it is stopped).
+    With restart, a running sandbox is stopped first (ending any agent session) and then
+    started again without a session, so nothing is writing while we fetch.
+    Returns the fetched 'sandbox-<name>/<branch>' names; raises FetchError."""
+    rec = config.sandbox_record(name)
+    if not rec:
+        raise FetchError(f"{name} was created by an older version of cs; cs doesn't fetch from it")
+    if rec.get("mode") != "clone" or not rec.get("copy"):
+        raise FetchError(f"{name} is a --mount sandbox: its work is already in your folder")
+    project, copy = Path(rec["project"]), Path(rec["copy"])
+    if not project.is_dir() or not copy.is_dir():
+        raise FetchError(f"{project} or its clean copy {copy} is missing")
+    try:
+        if restart:
+            sbx.run("stop", name, capture=True, check=False)
+        sbx.run("exec", name, "true", capture=True)  # starts it without an agent session
+    except sbx.SbxError as e:
+        raise FetchError(f"could not start {name}: {e}") from e
+    try:
+        return repocopy.fetch_sandbox(project, copy, name)
+    except repocopy.CopyError as e:
+        raise FetchError(str(e)) from e
+
+
+# ---- creating / launching -------------------------------------------------------------
 
 def print_findings(findings: list) -> None:
     w = max(len(f"{f.file}:{f.line}") for f in findings)
@@ -201,15 +409,17 @@ def precreate_scan(path: Path, mount: bool) -> None:
         warn(str(e))
     info("Scanning for secrets before creating the sandbox (`--no-scan` to skip) ...")
     try:
-        findings = scanner.scan(path, history=True, worktree=mount)
+        findings = scanner.scan(path, history=(not mount) or repo_root(path) is not None, worktree=mount)
     except scanner.ScannerUnavailable as e:
-        warn(f"secret scan skipped: {e}")
+        warn(f"the secret scan could not run: {e}")
+        if not typer.confirm("Create the sandbox without scanning?", default=False, err=True):
+            raise typer.Exit(1)
         return
     if not findings:
         info("No secrets found.")
         return
     warn(f"{len(findings)} possible secret(s) in what the sandbox would receive"
-         + (" (git history, including deleted files)" if not mount else "") + ":")
+         + (" (all git history, including deleted files and every branch)" if not mount else "") + ":")
     print_findings(findings)
     typer.echo("Rotate real credentials that were ever committed; deleting them later doesn't remove them "
                "from history.", err=True)
@@ -217,77 +427,92 @@ def precreate_scan(path: Path, mount: bool) -> None:
         raise typer.Exit(1)
 
 
-def create(name: str, path: Path, mount: bool) -> None:
-    args = ["create", "claude", "--kit", str(config.KIT_DIR), "--name", name]
+def create(name: str, project: Path, mount: bool, agent: str) -> None:
+    copy: Optional[Path] = None
     if mount:
         warn("--mount: the project folder is writable from the sandbox. The agent can plant git hooks, "
              ".envrc, editor tasks etc. that run on your host. Prefer the default clone mode.")
+        target_args = [str(project)]
     else:
-        args.append("--clone")
-    info(f"Creating sandbox {name} for {path} (first run installs tools; a few minutes)")
+        warn_remote_credentials(project)
+        try:
+            copy = repocopy.sync(project)
+        except repocopy.CopyError as e:
+            die(str(e))
+        target_args = ["--clone", str(copy)]
+    args = agents.create_args(agent, name, config.KIT_DIR, target_args)
+    info(f"Creating {agents.label(agent)} sandbox {name} for {project} (first run installs tools; a few minutes)")
     try:
-        sbx.run(*args, str(path))
+        sbx.run(*args)
     except sbx.SbxError as e:
         die(str(e))
+    config.record_sandbox(name, project, "mount" if mount else "clone", copy, agent)
+    for cmd in agents.post_create_commands(agent):
+        if sbx.run("exec", name, *cmd, capture=True, check=False).returncode != 0:
+            warn(f"could not run `{' '.join(cmd)}` in {name}; the agent may add attribution to commits")
     if not mount:
-        info(f"Clone mode: the agent works on its own copy. Bring its commits over with `cs fetch` "
-             f"(git remote '{remote_name(name)}').")
-        setup_sandbox_git(name, path)
+        info("Clone mode: the agent works on its own clone of your committed work. Bring its commits over "
+             f"with `cs fetch` (git remote '{remote_name(name)}').")
+        setup_sandbox_git(name, project)
 
 
-COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
+def run_argv(name: str, project: Path, agent: str, user_args: list[str]) -> list[str]:
+    """The `sbx run` arguments (without the sbx executable) that attach to the sandbox."""
+    extra = agents.agent_args(agent, user_args)
+    return ["run", "--name", name, *agents.run_flags(agent), *secrets.run_args(name, project),
+            *(["--", *extra] if extra else [])]
 
 
-def compose_file(path: Path, mount: bool) -> Optional[str]:
-    """The compose file the sandbox will see: committed files in clone mode, any file with --mount."""
-    tracked = set() if mount else set(git(path, "ls-files", "--", *COMPOSE_FILES).stdout.split())
-    for f in COMPOSE_FILES:
-        if (f in tracked) if not mount else (path / f).is_file():
-            return f
-    if not mount and any((path / f).is_file() for f in COMPOSE_FILES):
-        warn("a compose file exists but isn't committed, so the sandbox can't see it")
-    return None
-
-
-def compose(name: str, path: Path, mount: bool, *args: str) -> int:
-    f = compose_file(path, mount)
-    if not f:
-        die(f"no committed compose file ({', '.join(COMPOSE_FILES)}) in {path}")
-    return sbx.run("exec", name, "docker", "compose", "-f", f, *args, check=False).returncode
-
-
-def launch(path: Path, claude_args: list[str], attach: bool = True, mount: bool = False,
-           scan: bool = True) -> None:
+def launch(path: Path, agent_args: list[str], attach: bool = True, mount: bool = False,
+           scan: bool = True, agent: Optional[str] = None, dry_run: bool = False) -> None:
     config.ensure()
-    path = check_project_path(path)
-    if not mount:
-        root = repo_root(path)
-        if root is None:
-            die(f"{path} is not a git repository. Clone mode needs one:\n"
-                f"  git -C {path} init && git -C {path} add -A && git -C {path} commit -m 'Initial commit'\n"
-                f"or use `cs open --mount` to bind-mount it writable (less safe).")
-        if root != path:
-            info(f"Using repository root {root}")
-            path = check_project_path(root)
-        if git(path, "rev-parse", "--verify", "-q", "HEAD").returncode != 0:
-            die(f"{path} has no commits yet; clone mode needs at least one "
-                f"(git -C {path} commit --allow-empty -m 'Initial commit')")
-        if git(path, "status", "--porcelain").stdout.strip():
-            warn("you have uncommitted changes; the sandbox only sees committed work "
-                 "(commit them, then run `git fetch origin` inside the sandbox).")
-    name = sbx.name_for(path)
-    if not sbx.get(name):
+    wanted = config.agent(agent) if agent is not None else config.agent()
+    project = resolve_project(path, require_repo=not mount)
+    name = sbx.name_for(project)
+    box = sbx.get(name)
+    rec = config.sandbox_record(name)
+    if box and rec is None and box.workspaces and sbx._same_path(box.workspaces[0], config.copy_path(project)):
+        config.record_sandbox(name, project, "clone", config.copy_path(project))  # state was lost; adopt it
+        rec = config.sandbox_record(name)
+    if box and rec is None:
+        warn_legacy(name)
+        mode = "legacy"
+    elif box and rec:
+        mode = rec["mode"]
+        if mount and mode == "clone":
+            warn(f"{name} already exists in clone mode; --mount ignored (use `cs rebuild --mount` to switch)")
+    else:
+        mode = "mount" if mount else "clone"
+    if box:
+        use_agent = rec["agent"] if rec else "claude"  # an existing sandbox keeps its agent
+        if agent is not None and agent != use_agent:
+            warn(f"{name} runs {agents.label(use_agent)}; --agent {agent} ignored. "
+                 f"To switch: cs rebuild --agent {agent}")
+    else:
+        use_agent = wanted
+    if mode == "clone":
+        if not has_commits(project):
+            die(f"{project} has no commits yet; clone mode needs at least one "
+                f"(git -C {shell_quote(str(project))} commit --allow-empty -m 'Initial commit')")
+        warn_uncommitted(project)
+    if not box:
         if scan:
-            precreate_scan(path, mount)
-        create(name, path, mount)
-    sync_domains(name, path)
+            precreate_scan(project, mode == "mount")
+        create(name, project, mode == "mount", use_agent)
+    elif mode == "clone" and rec:
+        sync_clone(name, project, Path(rec["copy"]))
+    sync_domains(name, project)
+    ensure_registry_denies(name, project)
     if not attach:
-        if claude_args:
-            warn("claude arguments are ignored with --detach")
-        info(f"Sandbox {name} is ready; attach with `cs open {path}`")
+        if agent_args:
+            warn("agent arguments are ignored with --detach")
+        info(f"Sandbox {name} is ready; attach with `cs open {shell_quote(str(project))}`")
         return
-    sbx.exec_("run", "--name", name, *secrets.run_args(name, path),
-              *(["--", *claude_args] if claude_args else []))
+    argv = run_argv(name, project, use_agent, agent_args)
+    if dry_run:
+        typer.echo(" ".join(["sbx", *(shell_quote(a) for a in argv)]))
+        return
+    sbx.exec_(*argv)
 
 
 @app.callback(invoke_without_command=True)
@@ -295,6 +520,7 @@ def main(
     ctx: typer.Context,
     version: bool = typer.Option(False, "--version", help="Show version and exit."),
 ) -> None:
+    exe.init()
     if version:
         typer.echo(f"cs {__version__}")
         raise typer.Exit()
@@ -305,10 +531,13 @@ def main(
 @app.command("open", context_settings=PASSTHROUGH)
 def open_cmd(
     tokens: Optional[List[str]] = typer.Argument(None, metavar="[PATH] [CLAUDE_ARGS]...",
-                                                 help="Project directory (default: current), then args for claude."),
+                                                 help="Project directory (default: current), then args for the agent."),
     detach: bool = typer.Option(False, "--detach", "-d", help="Create/prepare the sandbox but don't attach."),
     mount: bool = typer.Option(False, "--mount", help="Bind-mount the folder writable instead of clone mode (less safe)."),
     no_scan: bool = typer.Option(False, "--no-scan", help="Skip the secret scan when creating a sandbox."),
+    agent: Optional[str] = AGENT_OPTION,
+    dry_run: bool = typer.Option(False, "--dry-run", hidden=True,
+                                 help="Prepare the sandbox, then print the `sbx run` command instead of running it."),
 ) -> None:
     """Start or re-attach the sandbox for PATH. e.g. `cs open . -- --continue`"""
     tokens = list(tokens or [])
@@ -317,7 +546,7 @@ def open_cmd(
         path = Path(tokens.pop(0))
     if tokens and tokens[0] == "--":
         tokens.pop(0)
-    launch(path, tokens, attach=not detach, mount=mount, scan=not no_scan)
+    launch(path, tokens, attach=not detach, mount=mount, scan=not no_scan, agent=agent, dry_run=dry_run)
 
 
 @app.command()
@@ -325,8 +554,14 @@ def new(
     name: str = typer.Argument(..., help="Project folder name, created under the workspace root."),
     clone: Optional[str] = typer.Option(None, "--clone", help="Git URL to clone instead of git init."),
     no_start: bool = typer.Option(False, "--no-start", help="Create the project but don't start a sandbox."),
+    agent: Optional[str] = AGENT_OPTION,
 ) -> None:
     """Create a new project folder + git repo and start its sandbox."""
+    if agent is not None:
+        try:
+            config.agent(agent)
+        except config.ConfigError as e:
+            die(str(e))
     if "/" in name or "\\" in name or name in {".", ".."} or name.startswith("-"):
         die("NAME must be a plain folder name; use `cs open PATH` for existing projects")
     try:
@@ -337,7 +572,8 @@ def new(
         die(f"{path} already exists. To sandbox it, run:  cs open {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     if clone:
-        if subprocess.run(["git", "clone", "--", clone, str(path)]).returncode != 0:
+        # the developer's own clone of a URL they chose: not hardened
+        if subprocess.run([exe.require("git"), "clone", "--", clone, str(path)]).returncode != 0:
             die("git clone failed")
     else:
         path.mkdir()
@@ -347,7 +583,7 @@ def new(
             die(f"created {path} but the initial commit failed (is git user.name/email set?):\n{r.stderr.strip()}")
         info(f"Created {path} (git init + initial commit)")
     if not no_start:
-        launch(path, [])
+        launch(path, [], agent=agent)
 
 
 # ---- lifecycle ----------------------------------------------------------------
@@ -358,14 +594,43 @@ def ls() -> None:
     sbx.exec_("ls")
 
 
+@app.command("sync")
+def sync_cmd(path: Path = typer.Argument(Path("."), help="Project directory (default: current).")) -> None:
+    """Sync the clean copy with your project and fast-forward the agent's clone, without attaching."""
+    project = resolve_project(path, require_repo=True)
+    name = sbx.name_for(project)
+    if not sbx.get(name):
+        die(f"no sandbox for {project} yet; run `cs open -d {project}` first")
+    rec = config.sandbox_record(name)
+    if rec is None:
+        warn_legacy(name)
+        raise typer.Exit(1)
+    if rec.get("mode") != "clone":
+        die(f"{name} is a --mount sandbox: it uses your folder directly, there is nothing to sync")
+    warn_uncommitted(project)
+    sync_clone(name, project, Path(rec["copy"]))
+
+
 @app.command()
 def fetch(sandbox: Optional[str] = typer.Argument(None, help="Sandbox name or project path (default: current dir).")) -> None:
     """Fetch the agent's commits from a clone-mode sandbox into your repo."""
-    name, path = target(sandbox)
-    if path is None or not fetch_sandbox_commits(path, name):
-        die(f"no git remote '{remote_name(name)}' in {path} (is {name} a clone-mode sandbox?)")
-    typer.echo(git(path, "branch", "-r", "--list", f"{remote_name(name)}/*").stdout.rstrip())
-    info(f"Merge or check out e.g.  git switch -c <branch> {remote_name(name)}/<branch>")
+    name, _ = target(sandbox)
+    if not sbx.get(name):
+        die(f"no sandbox named {name}")
+    try:
+        branches = fetch_from_sandbox(name)
+    except FetchError as e:
+        die(str(e))
+    if not branches:
+        info("The sandbox has no branches yet.")
+        return
+    typer.echo("\n".join(safe_text(b) for b in branches))
+    first = branches[0]
+    if _PLAIN.fullmatch(first) and "/" in first:  # a concrete example only for a plainly-named branch
+        local = first.split("/", 1)[1]
+        info(f"Merge or check out e.g.  git switch -c {shell_quote(local)} {shell_quote(first)}")
+    else:
+        info(f"Merge or check out e.g.  git switch -c <branch> {shell_quote(remote_name(name))}/<branch>")
 
 
 @app.command()
@@ -374,10 +639,39 @@ def stop(sandbox: Optional[str] = typer.Argument(None, help="Sandbox name or pro
     sbx.exec_("stop", target(sandbox)[0])
 
 
-def _remove(name: str, path: Optional[Path]) -> None:
-    if path is not None and fetch_sandbox_commits(path, name):
-        info(f"Fetched the agent's commits first (kept under refs/sandboxes/{name}/*)")
-    sbx.run("rm", "-f", name)
+def _remove(name: str, force: bool) -> None:
+    rec = config.sandbox_record(name)
+    copy = Path(rec["copy"]) if rec and rec.get("copy") else None
+    with (repocopy.lock(copy) if copy else contextlib.nullcontext()):  # no concurrent sync/fetch meanwhile
+        _remove_locked(name, force, rec)
+
+
+def _remove_locked(name: str, force: bool, rec: Optional[dict]) -> None:
+    if rec and rec.get("mode") == "clone":
+        try:
+            # stop first (ends any agent session), then start without one, so nothing writes while we fetch
+            fetched = fetch_from_sandbox(name, restart=True)
+            info(f"Fetched the agent's commits first ({len(fetched)} branch(es), as refs/remotes/{remote_name(name)}/* "
+                 "in your repo)")
+        except FetchError as e:
+            if not force:
+                die(f"could not fetch the agent's commits: {e}\nNothing was removed. Fix that, or use --force "
+                    "to delete anyway (unfetched commits are lost).")
+            warn(f"could not fetch the agent's commits ({e}); removing anyway because of --force")
+    elif rec is None:
+        if force:
+            warn(f"{name} is from an older version of cs: its commits are not fetched. Removing anyway (--force).")
+        else:
+            warn(f"{name} is from an older version of cs: cs won't fetch its commits "
+                 f"(do `git fetch {remote_name(name)}` in the project yourself if you need them).")
+            typer.confirm("Delete it without fetching?", default=False, abort=True)
+    try:
+        sbx.run("rm", "-f", name)
+    except sbx.SbxError as e:
+        die(str(e))
+    if rec and rec.get("copy"):
+        repocopy.delete(Path(rec["copy"]))
+    config.forget_sandbox(name)
     info(f"Removed {name}")
 
 
@@ -385,31 +679,41 @@ def _remove(name: str, path: Optional[Path]) -> None:
 def rm(
     sandbox: Optional[str] = typer.Argument(None, help="Sandbox name or project path (default: current dir)."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Don't ask for confirmation."),
+    force: bool = typer.Option(False, "--force", help="Delete even if fetching the agent's commits fails."),
 ) -> None:
-    """Delete a sandbox. The project folder and its domain list are kept."""
-    name, path = target(sandbox)
+    """Delete a sandbox (after fetching its commits). The project folder and its domain list are kept."""
+    name, _ = target(sandbox)
     if not sbx.get(name):
         die(f"no sandbox named {name}")
     if not yes:
         typer.confirm(f"Delete sandbox {name}? (its commits are fetched first; project files are not touched)",
                       abort=True)
-    _remove(name, path)
+    _remove(name, force)
 
 
 @app.command()
 def rebuild(
     path: Path = typer.Argument(Path("."), help="Project directory (default: current)."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Don't ask for confirmation."),
+    force: bool = typer.Option(False, "--force", help="Recreate even if fetching the agent's commits fails."),
     mount: bool = typer.Option(False, "--mount", help="Recreate in bind-mount mode instead of clone mode."),
+    agent: Optional[str] = typer.Option(None, "--agent", help="Agent for the recreated sandbox: claude or copilot "
+                                                              "(default: keep the sandbox's current agent)."),
 ) -> None:
-    """Delete and recreate a project's sandbox with the current kit."""
-    path = check_project_path(path)
-    name = sbx.name_for(path)
+    """Delete and recreate a project's sandbox with the current kit (fetching its commits first)."""
+    if agent is not None:
+        try:
+            config.agent(agent)
+        except config.ConfigError as e:
+            die(str(e))
+    project = resolve_project(path, require_repo=not mount)
+    name = sbx.name_for(project)
+    previous = agent_of(name) if config.sandbox_record(name) else None
     if sbx.get(name):
         if not yes:
             typer.confirm(f"Delete and recreate sandbox {name}? (its commits are fetched first)", abort=True)
-        _remove(name, path)
-    launch(path, [], mount=mount)
+        _remove(name, force)
+    launch(project, [], mount=mount, agent=agent or previous)
 
 
 @app.command()
@@ -417,7 +721,7 @@ def token(
     project: Path = typer.Argument(Path("."), help="Project directory (default: current)."),
     remove: bool = typer.Option(False, "--rm", help="Remove the project's GitHub token instead."),
 ) -> None:
-    """Store a repo-scoped GitHub token for this project's sandbox, so Claude can push and open PRs.
+    """Store a repo-scoped GitHub token for this project's sandbox, so the agent can push and open PRs.
 
     Create a fine-grained token at https://github.com/settings/personal-access-tokens/new with
     access to ONLY this repository and permissions: Contents (read/write), Pull requests
@@ -428,14 +732,22 @@ def token(
     if not sbx.get(name):
         die(f"no sandbox for {path} yet; run `cs open -d {path}` first")
     if remove:
-        sbx.run("secret", "rm", "github", "--sandbox", name, "-f", check=False)
+        if sbx.run("secret", "rm", "github", "--sandbox", name, "-f", check=False, capture=True).returncode != 0:
+            die(f"could not remove the GitHub token for {name} (was one set? see `sbx secret ls --sandbox {name}`)")
         info(f"Removed the GitHub token for {name}")
         return
+    mode = mode_of(name)
+    if mode == "mount":
+        die("cs token works for clone-mode sandboxes only: in --mount mode the sandbox shares your folder, "
+            "so configuring git there would change your own .git/config")
+    if mode == "legacy":
+        warn_legacy(name)
+        raise typer.Exit(1)
     repo = github_repo(path)
     if not repo:
         die(f"{path} has no GitHub remote; add one (git remote add origin https://github.com/OWNER/REPO.git)")
     try:
-        if (("global", "github") in sbx.secret_names()):
+        if ("global", "github") in sbx.secret_names():
             warn("a GLOBAL github secret exists (`sbx secret ls -g`); it applies to every sandbox. "
                  "Consider removing it: sbx secret rm github -g")
     except sbx.SbxError:
@@ -444,10 +756,10 @@ def token(
                f"(Contents: read/write, Pull requests: read/write). Create one at:\n"
                f"  https://github.com/settings/personal-access-tokens/new\n", err=True)
     # Let sbx prompt for the token itself, so cs never sees or passes the value.
-    if subprocess.run(["sbx", "secret", "set", "github", "--sandbox", name, "--force"]).returncode != 0:
+    if sbx.run("secret", "set", "github", "--sandbox", name, "--force", check=False).returncode != 0:
         die("sbx secret set failed")
     setup_sandbox_git(name, path)
-    info(f"Stored. Claude in {name} can now push branches to origin ({repo}) and open PRs with `gh`.")
+    info(f"Stored. The {agents.label(agent_of(name))} agent in {name} can now push branches to origin ({repo}) and open PRs with `gh`.")
     info("Protect your default branch on GitHub (require PR review, block force pushes).")
 
 
@@ -456,10 +768,8 @@ def scan_cmd(
     project: Path = typer.Argument(Path("."), help="Project directory (default: current)."),
     files: bool = typer.Option(False, "--files", help="Also scan the working tree, including untracked/ignored files."),
 ) -> None:
-    """Scan a repo for secrets with gitleaks: its git history (what a sandbox receives)."""
-    path = project.expanduser().resolve()
-    if not path.is_dir():
-        die(f"{path} is not a directory")
+    """Scan a repo for secrets with gitleaks: all git history (what a sandbox receives)."""
+    path = resolve_project(project)
     root = repo_root(path)
     if root is None and not files:
         die(f"{path} is not a git repository; use --files to scan its files")
@@ -472,18 +782,34 @@ def scan_cmd(
         return
     print_findings(findings)
     if not files:
-        typer.echo("\nOnly committed content is scanned (that's what a clone-mode sandbox gets). "
-                   "Gitignored files like .env never enter the sandbox.", err=True)
+        typer.echo("\nOnly committed content is scanned (that's what a clone-mode sandbox gets, from a clean "
+                   "copy: gitignored files like .env never enter it). The scan also runs when a sandbox is "
+                   "first created; run `cs scan` again any time.", err=True)
     raise typer.Exit(1)
 
 
-def _compose_target(project: Path) -> tuple[str, Path, bool]:
+# ---- docker compose ------------------------------------------------------------------
+
+SERVICE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def validate_services(services: list[str]) -> list[str]:
+    for s in services:
+        if not SERVICE_NAME.match(s):
+            raise ValueError(f"invalid service name {s!r}")
+    return services
+
+
+def _compose_target(project: Path) -> str:
     path, name = _project(project)
-    box = sbx.get(name)
-    if not box:
+    if not sbx.get(name):
         die("no sandbox for this project yet; run `cs open -d` first")
-    mount = git(path, "remote", "get-url", remote_name(name)).returncode != 0
-    return name, path, mount
+    return name
+
+
+def compose(name: str, *args: str) -> int:
+    # No host paths or file detection: compose finds the project's file inside the sandbox.
+    return sbx.run("exec", name, "docker", "compose", *args, check=False).returncode
 
 
 @app.command()
@@ -492,10 +818,15 @@ def up(
     project: Path = typer.Option(Path("."), "--project", "-p", help="Project directory (default: current)."),
 ) -> None:
     """Start the project's docker compose services inside its sandbox."""
-    name, path, mount = _compose_target(project)
-    rc = compose(name, path, mount, "up", "-d", "--wait", *(services or []))
+    try:
+        svc = validate_services(services or [])
+    except ValueError as e:
+        die(str(e))
+    name = _compose_target(project)
+    rc = compose(name, "up", "-d", "--wait", *svc)
     if rc != 0:
-        die(f"`docker compose up` failed (exit {rc}); if an image pull was blocked, see `cs blocked`", rc)
+        die(f"`docker compose up` failed (exit {rc}); if an image pull was blocked, see `cs blocked`. "
+            "Compose files must be committed (and synced: `cs sync`) for the sandbox to see them.", rc)
     info("Services are up. Publish a port to your host with e.g. `cs ports 8000`.")
 
 
@@ -505,8 +836,22 @@ def down(
     volumes: bool = typer.Option(False, "--volumes", "-v", help="Also delete the services' data volumes."),
 ) -> None:
     """Stop the project's docker compose services (data is kept unless --volumes)."""
-    name, path, mount = _compose_target(project)
-    raise typer.Exit(compose(name, path, mount, "down", *(["--volumes"] if volumes else [])))
+    raise typer.Exit(compose(_compose_target(project), "down", *(["--volumes"] if volumes else [])))
+
+
+_PORT_SPEC = re.compile(r"^(?:(\d{1,5}):)?(\d{1,5})(?:/(tcp|udp))?$")
+
+
+def parse_port_spec(spec: str) -> str:
+    """'8000' -> '8000:8000'; 'H:S[/proto]' validated (ports 1-65535). Raises ValueError."""
+    m = _PORT_SPEC.match(spec)
+    if not m:
+        raise ValueError(f"invalid port spec {spec!r}; use PORT or HOST_PORT:SANDBOX_PORT")
+    host, sandbox, proto = m.groups()
+    for p in (host, sandbox):
+        if p is not None and not 1 <= int(p) <= 65535:
+            raise ValueError(f"invalid port {p} in {spec!r}; ports are 1-65535")
+    return f"{host or sandbox}:{sandbox}" + (f"/{proto}" if proto else "")
 
 
 @app.command()
@@ -519,14 +864,13 @@ def ports(
     """List or publish sandbox ports on the host (localhost only), e.g. `cs ports 8000 5433:5432`."""
     _, name = _project(project)
     if not sbx.get(name):
-        die(f"no sandbox for this project yet; run `cs open -d` first")
+        die("no sandbox for this project yet; run `cs open -d` first")
     args = ["ports", name]
     for spec in specs or []:
-        if not re.fullmatch(r"(\d{1,5}:)?\d{1,5}(/(tcp|udp))?", spec):
-            die(f"invalid port spec {spec!r}; use PORT or HOST_PORT:SANDBOX_PORT")
-        if ":" not in spec:
-            port, _, proto = spec.partition("/")
-            spec = f"{port}:{port}" + (f"/{proto}" if proto else "")
+        try:
+            spec = parse_port_spec(spec)
+        except ValueError as e:
+            die(str(e))
         args += ["--unpublish" if remove else "--publish", spec]
     try:
         out = sbx.run(*args, capture=True).stdout.strip()
@@ -538,25 +882,17 @@ def ports(
 
 # ---- domains ------------------------------------------------------------------
 
-def _project(project: Path) -> tuple[Path, str]:
-    path = project.expanduser().resolve()
-    if not path.is_dir():
-        die(f"{path} is not a directory")
-    root = repo_root(path)
-    if root:
-        path = root
-    return path, sbx.name_for(path)
-
-
 @domain_app.command("add")
 def domain_add(
     host: str = typer.Argument(..., help="Host, e.g. api.stripe.com, *.example.com, host:443"),
     all_: bool = typer.Option(False, "--all", help="Add to the baseline for every sandbox."),
     project: Path = typer.Option(Path("."), "--project", "-p", help="Project directory (default: current)."),
+    private: bool = typer.Option(False, "--private", help="Allow loopback/link-local/private (LAN) addresses "
+                                                           "and local names, which reach your host or network."),
 ) -> None:
     """Allow HOST for this project (or all sandboxes with --all) and apply it now."""
     try:
-        host = config.validate_host(host)
+        host = config.validate_host(host, allow_private=private)
     except config.ConfigError as e:
         die(str(e))
     if host.startswith("*"):
@@ -592,7 +928,7 @@ def domain_rm(
         path, name = _project(project)
         file, scope, label = config.project_file(path), f"sandbox:{name}", name
     listed = config.remove_domain(file, host)
-    applied = host in config.load_state().get(scope, [])
+    applied = host in config.load_state()["rules"].get(scope, [])
     if not listed and not applied:
         die(f"{host} is not in {label}'s domain list")
     try:
@@ -621,7 +957,7 @@ def domain_ls(project: Path = typer.Option(Path("."), "--project", "-p", help="P
             if res == "**" and r.decision == "deny":
                 src = "default"
             elif r.from_kit:
-                src = "kit (claude base + dev-tools)"
+                src = "kit (agent base + dev-tools)"
             elif r.scope == "global":
                 src = "baseline" if res in baseline else "global (not managed by cs)"
             elif r.scope.startswith("sandbox:"):
@@ -659,9 +995,11 @@ def _existing_sandbox(project: Path) -> tuple[Path, str]:
 
 def _ask_hosts(key: str) -> list[str]:
     while True:
-        raw = typer.prompt(f"  Host(s) {key} is sent to, comma-separated (e.g. api.stripe.com)")
+        raw = typer.prompt(f"  Exact host(s) {key} is sent to, comma-separated (e.g. api.stripe.com)")
         try:
-            return [config.validate_host(h) for h in raw.split(",") if h.strip()]
+            hosts = [config.validate_hostname(h) for h in raw.split(",") if h.strip()]
+            if hosts:
+                return hosts
         except config.ConfigError as e:
             warn(str(e))
 
@@ -681,19 +1019,29 @@ def secrets_import(
     Values are never printed. Gitignored .env files don't enter clone-mode sandboxes,
     so this is how the app inside gets its environment.
     """
+    try:
+        _secrets_import(env_path, project)
+    except sbx.SbxError as e:
+        die(str(e))
+
+
+def _secrets_import(env_path: Path, project: Path) -> None:
     path, name = _existing_sandbox(project)
     env_path = env_path if env_path.is_absolute() else (Path.cwd() / env_path)
     if not env_path.is_file():
         die(f"{env_path} not found")
-    entries = secrets.parse_dotenv(env_path.read_text())
+    entries = secrets.parse_dotenv(env_path.read_text(encoding="utf-8", errors="replace"), on_warning=warn)
     if not entries:
         die(f"no variables found in {env_path}")
     env = secrets.read_env(path)
     already = {b.env for b in secrets.brokered(name)}
     hosts_added: list[str] = []
-    labels = {"secret": "looks secret", "connection": "URL with a password, can't be brokered",
+    labels = {"secret": "looks secret", "connection": "URL with credentials, can't be brokered",
               "plain": "looks like plain config", "empty": "empty"}
     for key, value in entries:
+        if secrets.is_reserved(key):
+            info(f"\n{key}: reserved name (it would break the sandbox or hijack its credentials); skipped")
+            continue
         kind = secrets.classify(key, value)
         if kind == "empty":
             continue
@@ -708,7 +1056,7 @@ def secrets_import(
         if choice == "s":
             continue
         if choice == "p" and kind != "plain":
-            if not typer.confirm("  Pass the real value? Claude and anything in the sandbox can read it", default=False):
+            if not typer.confirm("  Pass the real value? The agent and anything in the sandbox can read it", default=False):
                 continue
         if choice == "b":
             hosts = _ask_hosts(key)
@@ -730,20 +1078,26 @@ def secrets_import(
                     secrets.unbroker(name, b)
             env[key] = value
             info("  saved")
-    secrets.write_env(path, env)
+    try:
+        secrets.write_env(path, env)
+    except ValueError as e:
+        die(str(e))
     if hosts_added:
         try:
             reconcile(f"sandbox:{name}", config.read_domains(config.project_file(path)))
         except sbx.SbxError as e:
             warn(f"could not allow {', '.join(hosts_added)}: {e}")
-    info(f"\nDone. Restart the session (`cs`) for the changes to reach Claude's environment.")
+    info("\nDone. Restart the session (`cs`) for the changes to reach the agent's environment.")
 
 
 @secrets_app.command("ls")
 def secrets_ls(project: Path = typer.Option(Path("."), "--project", "-p", help="Project directory (default: current).")) -> None:
     """List the project's brokered secrets and env variables (names only)."""
     path, name = _existing_sandbox(project)
-    rows = [(b.env, "brokered", ", ".join(b.hosts)) for b in secrets.brokered(name)]
+    try:
+        rows = [(b.env, "brokered", ", ".join(b.hosts)) for b in secrets.brokered(name)]
+    except sbx.SbxError as e:
+        die(str(e))
     rows += [(k, "env", "") for k in secrets.read_env(path)]
     if not rows:
         info("Nothing set. Use `cs secrets import .env`.")
@@ -762,13 +1116,19 @@ def secrets_rm(
     """Remove a brokered secret or env variable from the project's sandbox."""
     path, name = _existing_sandbox(project)
     found = False
-    for b in secrets.brokered(name):
-        if b.env == key:
-            secrets.unbroker(name, b)
-            found = True
+    try:
+        for b in secrets.brokered(name):
+            if b.env == key:
+                secrets.unbroker(name, b)
+                found = True
+    except sbx.SbxError as e:
+        die(str(e))
     env = secrets.read_env(path)
     if env.pop(key, None) is not None:
-        secrets.write_env(path, env)
+        try:
+            secrets.write_env(path, env)
+        except ValueError as e:
+            die(str(e))
         found = True
     if not found:
         die(f"{key} is not set for {name}")
@@ -787,8 +1147,14 @@ def doctor() -> None:
         ok &= good
         typer.echo(f"{'✓' if good else '✗'} {label}" + (f"  {detail}" if detail else ""))
 
-    has_sbx = shutil.which("sbx") is not None
-    check("sbx on PATH", has_sbx)
+    sbx_path = exe.find("sbx")
+    has_sbx = sbx_path is not None
+    check("sbx on PATH", has_sbx, sbx_path or "")
+    try:
+        sbx.require()
+    except sbx.SbxError as e:
+        check("sbx usable", False, str(e))
+        has_sbx = False
     if has_sbx:
         v = sbx.run("version", capture=True, check=False)
         check("sbx version", v.returncode == 0, (v.stdout or "").strip().splitlines()[0] if v.stdout else "")
@@ -796,15 +1162,36 @@ def doctor() -> None:
             check("sbx daemon reachable", True, f"{len(sbx.list_sandboxes())} sandbox(es)")
         except sbx.SbxError as e:
             check("sbx daemon reachable", False, str(e))
-    check("git on PATH", shutil.which("git") is not None)
+    check("git on PATH", exe.find("git") is not None, exe.find("git") or "")
     check("kit present", (config.KIT_DIR / "dev-tools.yaml").exists(), str(config.KIT_DIR))
     config.ensure()
     check("config dir", True, str(config.CONFIG_DIR))
+    check("cache dir", True, str(config.cache_dir()))
     try:
         check("workspace root", True, str(config.workspace_root()))
     except config.ConfigError as e:
         check("workspace root", False, str(e))
+    try:
+        configured = config.agent()
+        check("agent", True, f"{configured} ({agents.label(configured)})")
+        if has_sbx:
+            good, detail = agent_login(configured)
+            check(f"{configured} login", good, detail)
+    except config.ConfigError as e:
+        check("agent", False, str(e))
     raise typer.Exit(0 if ok else 1)
+
+
+def agent_login(agent: str) -> tuple[bool, str]:
+    """Is the agent's service secret stored (globally, or for some sandbox)? -> (ok, detail)"""
+    service = agents.SERVICES[agent]
+    try:
+        found = any(n == service for _, n in sbx.secret_names())
+    except sbx.SbxError as e:
+        return False, f"could not list secrets: {e}"
+    if found:
+        return True, f"`{service}` secret present"
+    return False, f"no `{service}` secret; run `sbx secret set {service}` once (global; the host keeps the credential)"
 
 
 @app.command("config")
@@ -815,4 +1202,5 @@ def config_cmd() -> None:
     typer.echo(f"baseline:  {config.BASELINE_FILE}")
     typer.echo(f"projects:  {config.PROJECTS_DIR}/<folder>-<path-hash>.txt")
     typer.echo(f"state:     {config.STATE_FILE}")
+    typer.echo(f"copies:    {config.cache_dir() / 'repos'}/<folder>-<path-hash>")
     typer.echo(f"kit:       {config.KIT_DIR}")

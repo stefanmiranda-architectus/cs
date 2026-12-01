@@ -1,0 +1,261 @@
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from claude_sandbox import config, repocopy
+from claude_sandbox.gitutil import FETCH_FLAGS, GIT_DAEMON_FLAGS, current_branch, git, safe_flags
+
+
+def run(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch, cfg):
+    monkeypatch.setenv("CS_CACHE_DIR", str(tmp_path / "cache"))
+    p = tmp_path / "proj"
+    p.mkdir()
+    run(p, "init", "-q", "-b", "main")
+    run(p, "config", "user.name", "T")
+    run(p, "config", "user.email", "t@example.com")
+    (p / "a.txt").write_text("a", encoding="utf-8")
+    (p / ".env").write_text("SECRET=1", encoding="utf-8")
+    (p / ".gitignore").write_text(".env\n", encoding="utf-8")
+    run(p, "add", "a.txt", ".gitignore")
+    run(p, "commit", "-q", "-m", "one")
+    return p
+
+
+def test_safe_flags_disable_hooks_and_protocols():
+    flags = " ".join(safe_flags())
+    for f in ("core.hooksPath=", "core.fsmonitor=false", "protocol.allow=never", "protocol.file.allow=always",
+              "fetch.recurseSubmodules=false", "submodule.recurse=false"):
+        assert f in flags
+    assert "protocol.git.allow" not in flags  # the git protocol only for the sandbox daemon fetch
+    assert "protocol.git.allow=always" in " ".join(GIT_DAEMON_FLAGS)
+    assert "transfer.fsckObjects=true" in " ".join(FETCH_FLAGS) and "fetch.fsckObjects=true" in " ".join(FETCH_FLAGS)
+    assert not Path(flags.split("core.hooksPath=")[1].split(" ")[0]).exists()
+
+
+def test_copy_has_only_git_data_and_follows_project(project):
+    copy = repocopy.sync(project)
+    assert copy == config.copy_path(project)
+    assert sorted(p.name for p in copy.iterdir()) == [".git"]  # no worktree: no .env, no a.txt
+    assert run(copy, "rev-parse", "HEAD") == run(project, "rev-parse", "HEAD")
+    assert current_branch(copy) == "main"
+
+    run(project, "switch", "-q", "-c", "feature")
+    (project / "b.txt").write_text("b", encoding="utf-8")
+    run(project, "add", "b.txt")
+    run(project, "commit", "-q", "-m", "two")
+    run(project, "tag", "v1")
+    repocopy.sync(project)
+    assert current_branch(copy) == "feature"
+    assert run(copy, "rev-parse", "feature") == run(project, "rev-parse", "feature")
+    assert run(copy, "tag", "--list") == "v1"
+
+    run(project, "switch", "-q", "main")
+    run(project, "branch", "-q", "-D", "feature")
+    repocopy.sync(project)
+    assert current_branch(copy) == "main"
+    assert "feature" not in run(copy, "branch", "--list")  # pruned
+
+
+def test_detached_head(project):
+    run(project, "switch", "-q", "--detach")
+    (project / "c.txt").write_text("c", encoding="utf-8")
+    run(project, "add", "c.txt")
+    run(project, "commit", "-q", "-m", "detached work")
+    copy = repocopy.sync(project)
+    assert current_branch(copy) is None
+    assert run(copy, "rev-parse", "HEAD") == run(project, "rev-parse", "HEAD")
+
+
+def test_refuses_cache_inside_project(project, monkeypatch):
+    monkeypatch.setenv("CS_CACHE_DIR", str(project / "cache"))
+    with pytest.raises(repocopy.CopyError):
+        repocopy.sync(project)
+
+
+def test_fetch_sandbox_refs_reach_project(project):
+    copy = repocopy.sync(project)
+    # simulate sbx: a remote in the copy pointing at the sandbox's clone, with its two refspecs
+    sandbox_clone = project.parent / "sandbox-clone"
+    subprocess.run(["git", "clone", "-q", str(copy), str(sandbox_clone)], check=True, capture_output=True)
+    run(sandbox_clone, "config", "user.name", "T")
+    run(sandbox_clone, "config", "user.email", "t@example.com")
+    run(sandbox_clone, "switch", "-q", "-c", "claude/work")
+    (sandbox_clone / "w.txt").write_text("w", encoding="utf-8")
+    run(sandbox_clone, "add", "w.txt")
+    run(sandbox_clone, "commit", "-q", "-m", "agent work")
+    run(copy, "remote", "add", "sandbox-box", str(sandbox_clone))
+    run(copy, "config", "--add", "remote.sandbox-box.fetch", "+refs/heads/*:refs/sandboxes/box/*")
+    assert repocopy.fetch_sandbox(project, copy, "box") == ["sandbox-box/claude/work", "sandbox-box/main"]
+    assert run(project, "rev-parse", "refs/remotes/sandbox-box/claude/work") == run(sandbox_clone, "rev-parse", "HEAD")
+    assert run(project, "rev-parse", "refs/sandboxes/box/claude/work") == run(sandbox_clone, "rev-parse", "HEAD")
+    with pytest.raises(repocopy.CopyError):
+        repocopy.fetch_sandbox(project, copy, "other")
+
+
+def test_delete_only_inside_cache(project, tmp_path):
+    copy = repocopy.sync(project)
+    repocopy.delete(copy)
+    assert not copy.exists()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    repocopy.delete(outside)
+    assert outside.exists()
+
+
+def _all_object_text(repo: Path) -> str:
+    """Concatenated content of every object (reachable or not) in repo's object store."""
+    listing = run(repo, "cat-file", "--batch-all-objects", "--batch-check")
+    chunks = []
+    for line in listing.splitlines():
+        sha, kind = line.split()[:2]
+        chunks.append(subprocess.run(["git", "-C", str(repo), "cat-file", "-p", sha], capture_output=True,
+                                     text=True, errors="replace").stdout)
+    return "\n".join(chunks)
+
+
+def _project_with_unreachable_secrets(project: Path) -> None:
+    (project / ".gitignore").write_text("", encoding="utf-8")  # so the untracked file below can be stashed
+    run(project, "commit", "-q", "-am", "ungitignore")
+    (project / ".env").write_text("STASHED_MARKER_8f3a=1\n", encoding="utf-8")
+    run(project, "stash", "push", "-q", "-u")  # untracked .env now only in an unreachable stash commit
+    (project / "added.txt").write_text("ADDED_RESET_MARKER_77c1\n", encoding="utf-8")
+    run(project, "add", "added.txt")
+    run(project, "reset", "-q")  # blob stays in the object store, referenced by nothing
+    (project / "added.txt").unlink()
+    (project / "amend.txt").write_text("AMENDED_AWAY_MARKER_19d2\n", encoding="utf-8")
+    run(project, "add", "amend.txt")
+    run(project, "commit", "-q", "-m", "oops")
+    run(project, "reset", "-q", "--hard", "HEAD~1")  # commit only reachable through the reflog
+
+
+def test_copy_has_no_unreachable_objects(project):
+    _project_with_unreachable_secrets(project)
+    markers = ("STASHED_MARKER_8f3a", "ADDED_RESET_MARKER_77c1", "AMENDED_AWAY_MARKER_19d2")
+    assert all(m in _all_object_text(project) for m in markers)  # they ARE in the project's object store
+    copy = repocopy.sync(project)
+    text = _all_object_text(copy)
+    assert not any(m in text for m in markers)
+    assert "refs/stash" not in run(copy, "for-each-ref", "--format=%(refname)")
+    assert run(copy, "fsck", "--unreachable", "--no-reflogs") == ""
+
+
+def test_existing_hardlinked_copy_is_cleaned_on_sync(project):
+    """Copies made by older versions (git clone --local) contain everything; a sync prunes them."""
+    _project_with_unreachable_secrets(project)
+    copy = config.copy_path(project)
+    copy.parent.mkdir(parents=True)
+    subprocess.run(["git", "clone", "-q", "--local", "--no-checkout", str(project), str(copy)], check=True,
+                   capture_output=True)
+    assert "STASHED_MARKER_8f3a" in _all_object_text(copy)
+    repocopy.sync(project)
+    assert "STASHED_MARKER_8f3a" not in _all_object_text(copy)
+
+
+def test_deleted_branch_objects_are_pruned(project):
+    run(project, "switch", "-q", "-c", "temp")
+    (project / "t.txt").write_text("TEMP_BRANCH_MARKER_5e5e\n", encoding="utf-8")
+    run(project, "add", "t.txt")
+    run(project, "commit", "-q", "-m", "temp")
+    copy = repocopy.sync(project)
+    assert "TEMP_BRANCH_MARKER_5e5e" in _all_object_text(copy)
+    run(project, "switch", "-q", "main")
+    run(project, "branch", "-q", "-D", "temp")
+    repocopy.sync(project)
+    assert "TEMP_BRANCH_MARKER_5e5e" not in _all_object_text(copy)
+
+
+def test_detached_head_ref_is_pruned_when_attached(project):
+    run(project, "switch", "-q", "--detach")
+    copy = repocopy.sync(project)
+    assert run(copy, "for-each-ref", "refs/cs/") != ""
+    run(project, "switch", "-q", "main")
+    repocopy.sync(project)
+    assert run(copy, "for-each-ref", "refs/cs/") == ""
+
+
+def test_parent_repo_is_not_mistaken_for_the_copy(project, tmp_path, monkeypatch):
+    """A broken copy dir inside a parent git repo (e.g. dotfiles in ~) must not resolve to it."""
+    cache = tmp_path / "dotfiles-home"
+    cache.mkdir()
+    run(cache, "init", "-q")
+    monkeypatch.setenv("CS_CACHE_DIR", str(cache / "cache"))
+    copy = config.copy_path(project)
+    copy.mkdir(parents=True)
+    (copy / "stray.txt").write_text("x", encoding="utf-8")  # a dir without .git, inside the parent repo
+    repocopy.sync(project)
+    assert (copy / ".git").is_dir() and not (copy / "stray.txt").exists()
+    assert run(copy, "rev-parse", "--show-toplevel") == str(copy.resolve())
+    # the parent repo got nothing
+    assert run(cache, "for-each-ref") == ""
+
+
+def test_transient_git_error_does_not_delete_the_copy(project, monkeypatch):
+    copy = repocopy.sync(project)
+    marker = copy / ".git" / "keep-me"
+    marker.write_text("x", encoding="utf-8")
+    real = repocopy.cgit
+
+    def failing(c, *args, **kw):
+        if args[:1] == ("rev-parse",):
+            return subprocess.CompletedProcess(args, 128, "", "fatal: transient")
+        return real(c, *args, **kw)
+    monkeypatch.setattr(repocopy, "cgit", failing)
+    with pytest.raises(repocopy.CopyError):
+        repocopy.sync(project)
+    assert marker.exists()
+
+
+def test_failed_first_clone_only_removes_what_it_created(project, monkeypatch, tmp_path):
+    bare = tmp_path / "not-a-repo"
+    bare.mkdir()
+    copy = config.copy_path(bare)
+    with pytest.raises(repocopy.CopyError):
+        repocopy.sync(bare)  # clone fails
+    assert not copy.exists()  # the dir it created is gone
+
+
+def test_delete_requirements(project, tmp_path):
+    copy = repocopy.sync(project)
+    repos = config.repos_dir()
+    repocopy.delete(repos)  # never the repos dir itself
+    assert repos.exists() and copy.exists()
+    nogit = repos / "no-git-here"
+    nogit.mkdir()
+    repocopy.delete(nogit)  # no .git: not a copy
+    assert nogit.exists()
+    link = repos / "link"
+    link.symlink_to(tmp_path)
+    repocopy.delete(link)
+    assert tmp_path.exists() and link.is_symlink()
+    repocopy.delete(copy)
+    assert not copy.exists()
+
+
+def test_fetch_refuses_low_disk_space(project, monkeypatch):
+    copy = repocopy.sync(project)
+    monkeypatch.setattr(repocopy.shutil, "disk_usage", lambda p: type("U", (), {"free": 10 << 20})())
+    with pytest.raises(repocopy.CopyError, match="GiB free"):
+        repocopy.fetch_sandbox(project, copy, "box")
+
+
+def test_fetch_keeps_branches_named_head_and_drops_only_the_symbolic_ref(project):
+    copy = repocopy.sync(project)
+    clone = project.parent / "sbclone"
+    subprocess.run(["git", "clone", "-q", str(copy), str(clone)], check=True, capture_output=True)
+    run(clone, "config", "user.name", "T")
+    run(clone, "config", "user.email", "t@example.com")
+    run(clone, "switch", "-q", "-c", "topic/HEAD")
+    run(clone, "commit", "-q", "--allow-empty", "-m", "x")
+    run(copy, "remote", "add", "sandbox-box", str(clone))
+    run(copy, "config", "--add", "remote.sandbox-box.fetch", "+refs/heads/*:refs/sandboxes/box/*")
+    run(copy, "config", "--add", "remote.sandbox-box.fetch", "+refs/heads/*:refs/remotes/sandbox-box/*")
+    run(copy, "update-ref", "refs/remotes/sandbox-box/HEAD", run(copy, "rev-parse", "main"))
+    branches = repocopy.fetch_sandbox(project, copy, "box")
+    assert "sandbox-box/topic/HEAD" in branches
+    assert "sandbox-box/HEAD" not in branches
