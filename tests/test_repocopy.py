@@ -346,3 +346,89 @@ def test_cs_prune(project, monkeypatch):
     assert r.exit_code == 0, r.output
     assert refs() == []
     assert run(project, "rev-parse", "main") == main  # your branches are never touched
+
+
+def _commit_extra(project: Path, base: str, fname: str) -> str:
+    """A commit on top of base that only lives in the (fake) fetched refs."""
+    run(project, "switch", "-q", "--detach", base)
+    (project / fname).write_text(fname, encoding="utf-8")
+    run(project, "add", fname)
+    run(project, "commit", "-q", "-m", fname)
+    rev = run(project, "rev-parse", "HEAD")
+    run(project, "switch", "-q", "main")
+    return rev
+
+
+def test_fetch_report_shows_only_what_is_new(project, capsys, monkeypatch):
+    from claude_sandbox import cli
+
+    main = run(project, "rev-parse", "main")
+    a1 = _commit_extra(project, main, "a1")
+    _fake_fetch(project, "claude-proj", {"main": main, "feature/report": a1})
+    before = repocopy.sandbox_heads(project, "claude-proj")
+    assert before == {"main": main, "feature/report": a1}
+
+    # nothing changed
+    cli.report_fetched("claude-proj", project, before)
+    err = capsys.readouterr().err
+    assert "Fetched: nothing new since the last fetch" in err
+    assert "git branch -r --list 'sandbox-claude-proj/*'" in err
+
+    # the agent adds 2 commits to feature/report and makes fix/login with 3; its main stays yours
+    a3 = _commit_extra(project, _commit_extra(project, a1, "a2"), "a3")
+    l3 = _commit_extra(project, _commit_extra(project, _commit_extra(project, main, "l1"), "l2"), "l3")
+    _fake_fetch(project, "claude-proj", {"main": main, "feature/report": a3, "fix/login": l3})
+    cli.report_fetched("claude-proj", project, before)
+    lines = capsys.readouterr().err.splitlines()
+    assert lines[:3] == ["Fetched: 1 new branch, 1 updated",
+                         "  updated   feature/report  +2 commits",
+                         "  new       fix/login       3 commits"]  # its main (= yours) isn't listed
+    assert lines[3:] == ["To review a branch and then merge it, e.g. feature/report:",
+                         "  git log -p main..sandbox-claude-proj/feature/report",
+                         "  git merge sandbox-claude-proj/feature/report"]
+
+    # first fetch ever (nothing before); your repo on a detached HEAD
+    run(project, "switch", "-q", "--detach", "main")
+    cli.report_fetched("claude-proj", project, {})
+    err = capsys.readouterr().err
+    assert "2 new branches" in err and "  git log -p HEAD..sandbox-claude-proj/feature/report" in err
+    run(project, "switch", "-q", "main")
+
+    # rewritten history, and a branch name with shell characters (escaped; commands use a plain name)
+    r1 = _commit_extra(project, main, "r1")
+    _fake_fetch(project, "claude-proj", {"main": main, "feature/report": r1, "evil$(id)": l3})
+    cli.report_fetched("claude-proj", project, {"main": main, "feature/report": a3, "evil$(id)": main})
+    err = capsys.readouterr().err
+    assert "Fetched: 1 new branch, 2 updated" in err  # fix/login was not in that "before"
+    assert "rewritten feature/report" in err and "1 new commit (history was rewritten)" in err
+    assert "$(id)" not in err and "evil\\x24\\x28id\\x29" in err
+    assert "git merge sandbox-claude-proj/feature/report" in err  # the first *plainly named* branch
+
+    # git can't count (e.g. the old commit was garbage-collected): still listed, never hidden
+    monkeypatch.setattr(repocopy, "count_new", lambda *a, **k: None)
+    cli.report_fetched("claude-proj", project, {"main": main, "feature/report": a3, "evil$(id)": l3})
+    assert "updated   feature/report  (commits could not be counted)" in capsys.readouterr().err
+
+
+def test_count_new_retries_without_a_missing_old_commit(project):
+    main = run(project, "rev-parse", "main")
+    a1 = _commit_extra(project, main, "a1")
+    _fake_fetch(project, "claude-proj", {"x": a1})
+    assert repocopy.count_new(project, a1, "0" * 40) == 1
+    assert repocopy.count_new(project, "0" * 40) is None
+
+
+def test_cs_fetch_command(project, monkeypatch):
+    from typer.testing import CliRunner
+    from claude_sandbox import cli, config, sbx
+
+    main = run(project, "rev-parse", "main")
+    l1 = _commit_extra(project, main, "l1")
+    monkeypatch.setattr(cli, "target", lambda arg: ("claude-proj", project))
+    monkeypatch.setattr(sbx, "get", lambda n: sbx.Sandbox(n, "running", []))
+    monkeypatch.setattr(config, "sandbox_record", lambda n: {"mode": "clone", "project": str(project)})
+    monkeypatch.setattr(cli, "fetch_from_sandbox",
+                        lambda n, restart=False: _fake_fetch(project, n, {"main": main, "fix/login": l1}))
+    r = CliRunner().invoke(cli.app, ["fetch"])
+    assert r.exit_code == 0, r.output
+    assert "Fetched: 1 new branch" in r.output and "new       fix/login  1 commit" in r.output

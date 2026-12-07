@@ -17,7 +17,7 @@ import typer
 from typer.core import TyperGroup
 
 from . import __version__, agents, config, exe, mounts, repocopy, sbx, scan as scanner, envsecrets as secrets
-from .gitutil import git, has_commits, repo_root
+from .gitutil import current_branch, git, has_commits, repo_root
 
 
 class CsGroup(TyperGroup):
@@ -86,6 +86,12 @@ def remote_name(sandbox: str) -> str:
 
 
 _PLAIN = re.compile(r"[A-Za-z0-9._/-]+")
+
+
+def safe_text_lines(value: str) -> str:
+    """safe_text per line, keeping line breaks and spaces readable (for error text that may carry
+    git output from the sandbox)."""
+    return "\n".join(" ".join(safe_text(w) for w in line.split(" ")) for line in value.splitlines())
 
 
 def safe_text(value: str) -> str:
@@ -482,21 +488,30 @@ _FF_SCRIPT = (
 )
 
 
+PUSHED = "Pushed: "
+FETCHED = "Fetched:"
+
+
+def _section(label: str, text: str, ok: bool = True) -> None:
+    typer.secho(f"{label} {text}", fg="cyan" if ok else "yellow", err=True)
+
+
 def report_fast_forward(result: str) -> None:
     word, _, branch = result.strip().partition(" ")
+    branch = safe_text(branch)  # printed by a script inside the sandbox: agent-controlled
     messages = {
-        "ff": ("info", f"The agent's clone fast-forwarded to your latest commits on {branch}."),
-        "uptodate": ("info", f"The agent's clone is up to date with your {branch}."),
-        "diverged": ("warn", f"Your {branch} and the agent's {branch} have diverged; nothing was changed. "
-                             f"Ask the agent to merge or rebase onto host/{branch}."),
-        "dirty": ("warn", f"The agent's clone has uncommitted changes on {branch}; not updated."),
-        "detached": ("warn", "The agent's clone is on a detached HEAD; not updated."),
-        "nobranch": ("warn", f"Your project has no branch {branch} that the agent's clone could follow; not updated."),
-        "fetch-failed": ("warn", "could not fetch your work inside the sandbox; the agent's clone was not updated."),
-        "failed": ("warn", f"could not fast-forward the agent's clone on {branch}; nothing was changed."),
+        "ff": (True, f"{branch} fast-forwarded to your latest commits"),
+        "uptodate": (True, f"{branch} is up to date"),
+        "diverged": (False, f"not updated: your {branch} and the agent's {branch} have diverged. "
+                            f"Ask the agent to merge or rebase onto host/{branch}."),
+        "dirty": (False, f"not updated: the agent has uncommitted changes on {branch}"),
+        "detached": (False, "not updated: the agent's clone is on a detached HEAD"),
+        "nobranch": (False, f"not updated: the agent is on {branch}, which your project doesn't have"),
+        "fetch-failed": (False, "not updated: could not read your work inside the sandbox"),
+        "failed": (False, f"not updated: could not fast-forward {branch}"),
     }
-    kind, text = messages.get(word, ("warn", "could not tell whether the agent's clone is up to date."))
-    (info if kind == "info" else warn)(text)
+    ok, text = messages.get(word, (False, "could not tell whether the agent's clone is up to date"))
+    _section(PUSHED, text, ok)
 
 
 def sync_clone(name: str, project: Path, copy: Path) -> None:
@@ -909,11 +924,13 @@ def sync_cmd(path: Path = typer.Argument(Path("."), help="Project directory (def
         die(f"{name} is a --mount sandbox: it uses your folder directly, there is nothing to sync")
     warn_uncommitted(project)
     sync_clone(name, project, Path(rec["copy"]))
+    before = repocopy.sandbox_heads(project, name)
     try:
-        branches = fetch_from_sandbox(name)  # no restart: an open agent session keeps running
+        fetch_from_sandbox(name)  # no restart: an open agent session keeps running
     except FetchError as e:
-        die(f"fetching the agent's commits failed: {e}\n(the hand-over above still happened as reported)")
-    report_fetched(name, branches)
+        _section(FETCHED, f"failed: {safe_text_lines(str(e))}", ok=False)
+        raise typer.Exit(1)
+    report_fetched(name, project, before)
 
 
 @app.command()
@@ -922,25 +939,61 @@ def fetch(sandbox: Optional[str] = typer.Argument(None, help="Sandbox name or pr
     name, _ = target(sandbox)
     if not sbx.get(name):
         die(f"no sandbox named {name}")
+    rec = config.sandbox_record(name)
+    project = Path(rec["project"]) if rec and rec.get("project") else None
+    before = repocopy.sandbox_heads(project, name) if project and project.is_dir() else {}
     try:
-        branches = fetch_from_sandbox(name)
+        fetch_from_sandbox(name)  # raises FetchError when there's no record or project folder
     except FetchError as e:
-        die(str(e))
-    report_fetched(name, branches)
+        die(safe_text_lines(str(e)))
+    assert project is not None
+    report_fetched(name, project, before)
 
 
-def report_fetched(name: str, branches: list[str]) -> None:
-    """Print what `cs fetch` / `cs sync` brought over, with an example of how to use it."""
-    if not branches:
-        info("The sandbox has no branches yet.")
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}" + ("" if n == 1 else "es" if word.endswith(("ch", "sh", "s", "x")) else "s")
+
+
+def report_fetched(name: str, project: Path, before: dict[str, str]) -> None:
+    """After a fetch: which of the agent's branches are new or changed, counting only commits you
+    don't have yet, plus commands to review and merge the first one."""
+    after = repocopy.sandbox_heads(project, name)
+    rows = []  # (kind, branch, text)
+    for branch, sha in sorted(after.items()):
+        old = before.get(branch)
+        if old == sha:
+            continue
+        n = repocopy.count_new(project, sha, old)
+        if n == 0:
+            continue  # nothing you don't already have (e.g. its main is your main)
+        if n is None:  # git couldn't count: still show it
+            rows.append(("new" if old is None else "updated", branch, "(commits could not be counted)"))
+        elif old is None:
+            rows.append(("new", branch, _plural(n, "commit")))
+        elif repocopy.is_ancestor(project, old, sha):
+            rows.append(("updated", branch, f"+{_plural(n, 'commit')}"))
+        else:
+            rows.append(("rewritten", branch, f"{_plural(n, 'new commit')} (history was rewritten)"))
+    if not rows:
+        _section(FETCHED, f"nothing new since the last fetch (all of its branches: git branch -r --list "
+                          f"{shell_quote(remote_name(name) + '/*')})")
         return
-    typer.echo("\n".join(safe_text(b) for b in branches))
-    first = branches[0]
-    if _PLAIN.fullmatch(first) and "/" in first:  # a concrete example only for a plainly-named branch
-        local = first.split("/", 1)[1]
-        info(f"Merge or check out e.g.  git switch -c {shell_quote(local)} {shell_quote(first)}")
-    else:
-        info(f"Merge or check out e.g.  git switch -c <branch> {shell_quote(remote_name(name))}/<branch>")
+    counts = [_plural(sum(1 for r in rows if r[0] == "new"), "new branch")] if any(r[0] == "new" for r in rows) else []
+    changed = sum(1 for r in rows if r[0] != "new")
+    if changed:
+        counts.append(f"{changed} updated")
+    _section(FETCHED, ", ".join(counts))
+    width = max(len(safe_text(r[1])) for r in rows)
+    for kind, branch, text in rows:  # same stream as the heading, so they stay together when piped
+        typer.echo(f"  {kind:<9} {safe_text(branch):<{width}}  {text}", err=True)
+    # ready-to-paste commands for the first plainly named branch (others could hold shell characters)
+    plain = next((r[1] for r in rows if _PLAIN.fullmatch(r[1])), None)
+    ref = shell_quote(f"{remote_name(name)}/{plain}") if plain else f"{remote_name(name)}/<branch>"
+    base = current_branch(project) or "HEAD"
+    typer.echo(f"To review a branch and then merge it, e.g. {plain}:" if plain
+               else "To review a branch and then merge it:", err=True)
+    typer.echo(f"  git log -p {shell_quote(base)}..{ref}", err=True)
+    typer.echo(f"  git merge {ref}", err=True)
 
 
 @app.command()
@@ -1013,13 +1066,15 @@ def _remove(name: str, force: bool) -> None:
 def _remove_locked(name: str, force: bool, rec: Optional[dict]) -> None:
     if rec and rec.get("mode") == "clone":
         try:
+            project = Path(rec["project"])
+            before = repocopy.sandbox_heads(project, name) if project.is_dir() else {}
             # stop first (ends any agent session), then start without one, so nothing writes while we fetch
-            fetched = fetch_from_sandbox(name, restart=True)
-            info(f"Fetched the agent's commits first ({len(fetched)} branch(es), as refs/remotes/{remote_name(name)}/* "
-                 "in your repo)")
+            fetch_from_sandbox(name, restart=True)
+            report_fetched(name, project, before)
+            info(f"The agent's branches stay in your repo as {remote_name(name)}/* (clean up later with `cs prune`).")
         except FetchError as e:
             if not force:
-                die(f"could not fetch the agent's commits: {e}\nNothing was removed. Fix that, or use --force "
+                die(f"could not fetch the agent's commits: {safe_text_lines(str(e))}\nNothing was removed. Fix that, or use --force "
                     "to delete anyway (unfetched commits are lost).")
             warn(f"could not fetch the agent's commits ({e}); removing anyway because of --force")
     elif rec is None:

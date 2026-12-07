@@ -202,9 +202,14 @@ def test_resolve_project(cfg, tmp_path):
 
 def test_fast_forward_report(capsys):
     cli.report_fast_forward("diverged main")
-    assert "merge or rebase" in capsys.readouterr().err
+    assert "Pushed:  not updated" in capsys.readouterr().err
     cli.report_fast_forward("ff main")
-    assert "fast-forwarded" in capsys.readouterr().err
+    assert "Pushed:  main fast-forwarded" in capsys.readouterr().err
+    cli.report_fast_forward("uptodate main")
+    assert "Pushed:  main is up to date" in capsys.readouterr().err
+    cli.report_fast_forward("dirty evil\x1b]0;pwned\x07")  # the branch name comes from inside the sandbox
+    err = capsys.readouterr().err
+    assert "not updated: the agent has uncommitted changes" in err and "\x1b" not in err and "\x07" not in err
 
 
 @pytest.mark.parametrize("answer,aborts", [(False, True), (True, False)])
@@ -594,18 +599,15 @@ def test_sync_hands_over_then_fetches(cfg, tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "warn_uncommitted", lambda p: None)
     calls = []
     monkeypatch.setattr(cli, "sync_clone", lambda n, p, c: calls.append("sync"))
-
-    def fetched(name, restart=False):
-        calls.append(("fetch", restart))
-        return ["sandbox-claude-proj/fix/login"]
-    monkeypatch.setattr(cli, "fetch_from_sandbox", fetched)
+    monkeypatch.setattr(cli, "fetch_from_sandbox", lambda name, restart=False: calls.append(("fetch", restart)) or [])
+    monkeypatch.setattr(cli, "report_fetched", lambda name, project, before: calls.append(("report", before)))
     r = runner.invoke(cli.app, ["sync"])
     assert r.exit_code == 0, r.output
-    assert calls == ["sync", ("fetch", False)]  # hand over first; never restart (keeps an open session alive)
-    assert "sandbox-claude-proj/fix/login" in r.output
+    # hand over first; never restart (keeps an open session alive); report against the pre-fetch state
+    assert calls == ["sync", ("fetch", False), ("report", {})]
 
     def broken(name, restart=False):
         raise cli.FetchError("daemon down")
     monkeypatch.setattr(cli, "fetch_from_sandbox", broken)
     r = runner.invoke(cli.app, ["sync"])
-    assert r.exit_code != 0 and "fetching the agent's commits failed" in r.output and "daemon down" in r.output
+    assert r.exit_code != 0 and "Fetched: failed: daemon down" in r.output

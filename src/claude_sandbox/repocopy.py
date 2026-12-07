@@ -209,3 +209,30 @@ def delete_refs(project: Path, refs: list[str]) -> None:
         r = git(project, "update-ref", "--no-deref", "-d", ref)
         if r.returncode != 0:
             raise CopyError(f"could not delete {ref}: {r.stderr.strip()}")
+
+
+def sandbox_heads(project: Path, sandbox: str) -> dict[str, str]:
+    """The fetched branches of a sandbox in the project: {branch: commit} (without the symbolic HEAD)."""
+    prefix = f"refs/remotes/sandbox-{sandbox}/"
+    out = git(project, "for-each-ref", "--format=%(objectname) %(refname)", prefix).stdout
+    heads = {}
+    for line in out.splitlines():
+        sha, _, ref = line.partition(" ")
+        if ref.startswith(prefix) and ref != prefix + "HEAD":
+            heads[ref[len(prefix):]] = sha
+    return heads
+
+
+def count_new(project: Path, rev: str, since: str | None = None) -> int | None:
+    """Commits on rev that you don't have (not on your branches, tags or non-sandbox remotes such as
+    origin), and that weren't already on `since` (the branch's previous commit). None if git can't
+    tell (e.g. `since` was garbage-collected): retried without `since` first."""
+    r = git(project, "rev-list", "--count", rev, "--not", *([since] if since else []),
+            "--exclude=sandbox-*", "--remotes", "--branches", "--tags")
+    if r.returncode == 0 and r.stdout.strip().isdigit():
+        return int(r.stdout.strip())
+    return count_new(project, rev) if since else None
+
+
+def is_ancestor(project: Path, old: str, new: str) -> bool:
+    return git(project, "merge-base", "--is-ancestor", old, new).returncode == 0

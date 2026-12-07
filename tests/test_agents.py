@@ -247,19 +247,6 @@ def test_shell_quote_posix_and_powershell():
     assert cli.shell_quote("it's", windows=True) == "'it''s'"
 
 
-def test_fetch_prints_escaped_names_and_quoted_suggestion(cfg, monkeypatch, capsys):
-    monkeypatch.setattr(sbx, "get", lambda n: sbx.Sandbox(n, "running", []))
-    monkeypatch.setattr(cli, "target", lambda arg: ("box", None))
-    monkeypatch.setattr(cli, "fetch_from_sandbox", lambda n, restart=False: ["sandbox-box/evil\x1b]0;x\x07$(id)"])
-    cli.fetch("box")
-    cap = capsys.readouterr()
-    assert "\x1b" not in cap.out + cap.err and "\x07" not in cap.out + cap.err
-    assert "$(id)" not in cap.out and "$(id)" not in cap.err  # escaped, so no live command text
-    monkeypatch.setattr(cli, "fetch_from_sandbox", lambda n, restart=False: ["sandbox-box/topic/x"])
-    cli.fetch("box")
-    assert "git switch -c topic/x sandbox-box/topic/x" in capsys.readouterr().err
-
-
 def test_target_prefers_sandbox_over_directory_only_for_plain_names(cfg, tmp_path, monkeypatch):
     proj = tmp_path / "proj"
     proj.mkdir()
