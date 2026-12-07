@@ -16,7 +16,7 @@ from typing import List, Optional
 import typer
 from typer.core import TyperGroup
 
-from . import __version__, agents, config, exe, repocopy, sbx, scan as scanner, envsecrets as secrets
+from . import __version__, agents, config, exe, mounts, repocopy, sbx, scan as scanner, envsecrets as secrets
 from .gitutil import git, has_commits, repo_root
 
 
@@ -57,6 +57,9 @@ app.add_typer(domain_app, name="domain")
 secrets_app = typer.Typer(help="Manage secrets and environment variables for a project's sandbox.",
                           pretty_exceptions_show_locals=False)
 app.add_typer(secrets_app, name="secrets")
+mount_app = typer.Typer(help="Show gitignored project folders (e.g. test output) to the sandbox, read-only.",
+                        pretty_exceptions_show_locals=False)
+app.add_typer(mount_app, name="mount")
 
 AGENT_OPTION = typer.Option(None, "--agent", help="Coding agent for a NEW sandbox: claude or copilot "
                                                    "(default: `agent` in config.toml, else claude).")
@@ -593,7 +596,9 @@ def create(name: str, project: Path, mount: bool, agent: str) -> None:
             copy = repocopy.sync(project)
         except repocopy.CopyError as e:
             die(str(e))
-        target_args = ["--clone", str(copy)]
+        target_args = ["--clone", str(copy), *mount_specs(project)]
+    if mount and read_mounts(project):
+        warn("--mount: the whole folder is already visible to the sandbox; `cs mount` folders don't apply")
     args = agents.create_args(agent, name, config.KIT_DIR, target_args)
     info(f"Creating {agents.label(agent)} sandbox {name} for {project} (first run installs tools; a few minutes)")
     try:
@@ -608,6 +613,52 @@ def create(name: str, project: Path, mount: bool, agent: str) -> None:
         info("Clone mode: the agent works on its own clone of your committed work. Bring its commits over "
              f"with `cs fetch` (git remote '{remote_name(name)}').")
         setup_sandbox_git(name, project)
+
+
+def read_mounts(project: Path) -> list[str]:
+    try:
+        return mounts.read(project)
+    except mounts.MountError as e:
+        warn(f"{e}; no folders are mounted")
+        return []
+
+
+def mount_specs(project: Path) -> list[str]:
+    """`sbx create` arguments for the project's read-only folders, each checked again now."""
+    specs = []
+    for rel in read_mounts(project):
+        try:
+            specs.append(mounts.spec(project, rel))
+        except mounts.MountError as e:
+            warn(f"not mounting {rel}/: {e}")
+    return specs
+
+
+def link_mounts(name: str, project: Path) -> None:
+    """Make the project's `cs mount` folders reachable at their usual path in the agent's checkout,
+    and say which ones need `cs rebuild` (sbx only attaches folders when it creates a sandbox)."""
+    rels = read_mounts(project)
+    if not rels:
+        return
+    box = sbx.get(name)
+    workspaces = box.workspaces if box else []
+    present = [r for r in rels if mounts.applied(workspaces, r)]
+    missing = [r for r in rels if r not in present]
+    if missing:
+        warn(f"{', '.join(r + '/' for r in missing)} not mounted in {name} yet: sbx can only add folders when it "
+             "creates a sandbox. Run `cs rebuild` to apply (it fetches the agent's commits first).")
+    if not present:
+        return
+    r = sbx.run("exec", name, "sh", "-c", mounts.LINK_SCRIPT, "sh", *present, capture=True, check=False)
+    for line in (r.stdout or "").splitlines():
+        what, _, rel = line.partition(" ")
+        if what == "exists":
+            warn(f"the agent's checkout already has a {rel} of its own, so the read-only mount is only at "
+                 f"{mounts.target(rel)}; remove {rel} inside the sandbox and run `cs` again to link it")
+        elif what == "failed":
+            warn(f"could not link {rel} in the agent's checkout; it is still readable at {mounts.target(rel)}")
+    if r.returncode != 0:
+        warn(f"could not link the mounted folders into {name}'s checkout; they are under {mounts.BASE}/")
 
 
 def run_argv(name: str, project: Path, agent: str, user_args: list[str],
@@ -663,6 +714,8 @@ def launch(path: Path, agent_args: list[str], attach: bool = True, mount: bool =
         create(name, project, mode == "mount", use_agent)
     elif mode == "clone" and rec:
         sync_clone(name, project, Path(rec["copy"]))
+    if mode == "clone":
+        link_mounts(name, project)
     sync_domains(name, project)
     ensure_registry_denies(name, project)
     if not attach:
@@ -751,6 +804,86 @@ def new(
         info(f"Created {path} (git init + initial commit)")
     if not no_start:
         launch(path, [], agent=agent)
+
+
+# ---- read-only folders ---------------------------------------------------------------
+
+def _mount_status(project: Path) -> tuple[Optional[str], list[str]]:
+    """(the project's sandbox mode or None if it has none, that sandbox's workspaces)."""
+    name = sbx.name_for(project)
+    box = sbx.get(name)
+    return (mode_of(name), box.workspaces) if box else (None, [])
+
+
+def _not_clone_note(mode: Optional[str]) -> None:
+    if mode == "mount":
+        info("Note: this project's sandbox is a --mount sandbox: it sees (and can change) the whole folder "
+             "already, so read-only folders only apply after `cs rebuild` in clone mode.")
+    elif mode == "legacy":
+        info("Note: this project's sandbox is from an older cs; folders apply after `cs rebuild`.")
+
+
+@mount_app.command("add")
+def mount_add(folder: Path = typer.Argument(..., help="A gitignored folder inside the project, e.g. data")) -> None:
+    """Show a gitignored project folder to the sandbox, read-only and live (e.g. test output)."""
+    project = resolve_project(Path("."), require_repo=True)
+    try:
+        rel = mounts.resolve(project, folder)
+        rels = mounts.read(project)
+    except mounts.MountError as e:
+        die(str(e))
+    clash = next((r for r in rels if r != rel and mounts.overlaps(r, rel)), None)
+    if clash:
+        die(f"{rel}/ overlaps {clash}/, which is already mounted; remove that first (cs mount rm {clash})")
+    if rel in rels:
+        info(f"{rel}/ is already set up for {project}.")
+    else:
+        mounts.write(project, [*rels, rel])
+        info(f"Added {rel}/ for {project}: the agent sees it read-only at {rel}/ in its checkout (and at "
+             f"{mounts.target(rel)}). It isn't scanned for secrets, so keep credentials out of it.")
+    mode, workspaces = _mount_status(project)
+    _not_clone_note(mode)
+    if mode == "clone" and not mounts.applied(workspaces, rel):
+        info("This project's sandbox already exists, and sbx can only add folders when it creates one. "
+             "Run `cs rebuild` to apply: it fetches the agent's commits first, but ends the current session "
+             "and drops uncommitted work, tools installed by hand and docker compose data inside the sandbox.")
+
+
+@mount_app.command("ls")
+def mount_ls(path: Path = typer.Argument(Path("."), help="Project directory (default: current).")) -> None:
+    """List the project's read-only folders and whether its sandbox has them."""
+    project = resolve_project(path, require_repo=True)
+    try:
+        rels = mounts.read(project)
+    except mounts.MountError as e:
+        die(str(e))
+    if not rels:
+        info("No folders mounted. Add one with `cs mount add <folder>`.")
+        return
+    mode, workspaces = _mount_status(project)
+    for rel in rels:
+        state = ("" if mode != "clone" else
+                 "  mounted" if mounts.applied(workspaces, rel) else "  not in the sandbox yet (cs rebuild)")
+        typer.echo(f"{rel}/{state}")
+    _not_clone_note(mode)
+
+
+@mount_app.command("rm")
+def mount_rm(folder: str = typer.Argument(..., help="The folder, as `cs mount ls` shows it (e.g. data)")) -> None:
+    """Stop showing a folder to the sandbox (from its next `cs rebuild`)."""
+    project = resolve_project(Path("."), require_repo=True)
+    rel = folder.strip().replace("\\", "/").removeprefix("./").rstrip("/")
+    try:
+        rels = mounts.read(project)
+    except mounts.MountError as e:
+        die(str(e))
+    if rel not in rels:
+        die(f"{rel}/ isn't mounted for {project} (see `cs mount ls`)")
+    mounts.write(project, [r for r in rels if r != rel])
+    info(f"Removed {rel}/ for {project}.")
+    mode, workspaces = _mount_status(project)
+    if mode == "clone" and mounts.applied(workspaces, rel):
+        info("The running sandbox still has it (read-only) until `cs rebuild`.")
 
 
 # ---- lifecycle ----------------------------------------------------------------

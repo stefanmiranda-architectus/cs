@@ -15,6 +15,10 @@ to run.
   source). If they mention new commits, `git fetch host` and merge or rebase.
   The developer brings your commits to their machine with `cs fetch`.
 - Uncommitted work is lost when the sandbox is removed, so commit regularly.
+- The developer may share gitignored folders of their project with you, such as test-run
+  output in `data/`: they appear at their usual path in your checkout (a symlink into
+  `/mnt/cs/`), are **read-only**, and update live as the developer's tools write to them.
+  Read them, but write your own analyses and temp files elsewhere in the sandbox.
 
 ## Git and GitHub workflow
 - Work on a feature branch; never commit to or push `main`/`master`. Name it the

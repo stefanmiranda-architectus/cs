@@ -34,6 +34,8 @@ one sandbox per project, with a default dev-tools kit and per-project network al
      (see [the FAQ](#faq-will-the-agents-branches-clutter-my-repo)).
    - `cs sync` does both at once, from your project folder: hands your commits over, then fetches the agent's.
    - Need a site it can't reach? `cs domain add <host>`. Need your app's env? `cs secrets import .env`.
+   - Want it to read test output from a gitignored folder such as `data/`? `cs mount add data`
+     (read-only; see [Read-only folders](#read-only-folders-test-data-and-other-output)).
 6. **When you're done:** leave the agent as usual. `cs stop` stops the sandbox and `cs rm` deletes it
    (it fetches the agent's commits first).
 
@@ -137,6 +139,8 @@ cs ports 8000 5433:5432                     # reach sandbox ports from your host
 cs scan [--files]                           # look for secrets in git history (what a sandbox receives)
 cs secrets import .env                      # per variable: broker / dev value / pass / skip
 cs secrets ls | cs secrets rm KEY
+cs mount add data                           # show a gitignored folder to the sandbox, read-only + live
+cs mount ls | cs mount rm data              # (new or removed folders apply from the next `cs rebuild`)
 
 cs token                                    # let the agent push branches + open PRs (repo-scoped token)
 cs token --rm                               # take that ability away again
@@ -302,6 +306,26 @@ Variables whose names would break the sandbox or hijack its credentials (`GH_TOK
 DNS hostnames (no wildcards, IPs, CIDR ranges or ports). Multi-line values and PEM blocks in a `.env` are skipped. **On Windows** there is
 no mode 600: the file's privacy relies on your user profile's ACLs.
 
+### Read-only folders (test data and other output)
+
+Gitignored files never reach the sandbox, so the agent can't see, say, test-run output your tools
+write to `data/`. `cs mount add data` changes that for one folder: the sandbox gets it **read-only**
+and **live**, so files written on your host appear inside immediately. The agent finds it where it
+expects it, at `data/` in its checkout (a symlink to `/mnt/cs/data`, which git inside the sandbox
+ignores). It can't change anything there, not even as root; it writes its own analyses and temp files
+inside the sandbox.
+
+- The folder must be inside the project and **gitignored**, with nothing in it committed (cs refuses
+  otherwise; add `data/` to `.gitignore` first). Folder names may use letters, digits, `.`, `_`, `-`.
+- sbx only attaches folders when it **creates** a sandbox (and won't mount one inside the agent's
+  clone, hence the symlink). For an existing sandbox, run `cs rebuild` once after `cs mount add`;
+  `cs` reminds you on every launch until you do. A rebuild fetches the agent's commits first, but
+  ends the current session and drops its uncommitted work, tools installed by hand and compose data.
+- The folder is **not** scanned for secrets, and the agent can read all of it: keep credentials out.
+- If the agent's checkout already has its own `data`, `cs` leaves it alone and tells you; the folder
+  is still at `/mnt/cs/data`.
+- `--mount` sandboxes see the whole project folder anyway, so `cs mount` doesn't apply to them.
+
 **Docker Compose.** Each sandbox has its own Docker engine. `cs up` starts the project's
 committed compose file inside the sandbox (nothing starts automatically), reached on
 `localhost` from inside, as on your machine. `cs ports` publishes a port to your host.
@@ -344,6 +368,7 @@ download that isn't signature-verified.
 | `projects/<folder>-<hash>.txt` | Domains for one project, keyed by its full path |
 | `projects/<folder>-<hash>.env.json` | Plain/dev env values for one project (mode 600; Windows: profile ACLs) |
 | `projects/<folder>-<hash>.env` | Generated from the JSON for `sbx run --env-file` |
+| `projects/<folder>-<hash>.mounts` | Read-only folders for one project (`cs mount`), one relative path per line |
 | `state.json` | `rules`: which rules `cs` applied (so removals can be revoked); `sandboxes`: project, mode, copy and agent per sandbox (`.bak` = previous version) |
 
 `config.toml` also has `scan_on_create = true`. `$CS_CONFIG_DIR` (absolute) overrides
