@@ -3,6 +3,41 @@
 Run a coding agent (Claude Code or GitHub Copilot CLI) in a [Docker Sandbox](https://docs.docker.com/ai/sandboxes/) (`sbx`),
 one sandbox per project, with a default dev-tools kit and per-project network allowlists.
 
+## Quick start
+
+1. **Prerequisites:** [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) (the `sbx` CLI,
+   signed in) and git with `user.name`/`user.email` set.
+2. **Install `cs`** (Windows: see [Install](#install)), then open a new terminal:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/stefanmiranda-architectus/cs/main/install.sh | sh
+   ```
+3. **Check your setup:** `cs doctor`. Every line should be ✓, except "claude login" before your
+   first login (a `·` note, see step 4).
+4. **Start a sandbox for your project:**
+   ```bash
+   cd ~/workspace/my-repo
+   cs .
+   ```
+   The first time, this scans the repo for secrets, creates the project's sandbox and drops you
+   into the agent. After that, `cs .` re-attaches to the same sandbox. A folder that isn't a git
+   repo yet gets an offer to `git init` and make a first commit.
+
+   **First time only: log in inside Claude.** Run `/login` (or follow Claude's prompt), choose your
+   Claude account (Team/Enterprise/Pro/Max) and finish in the browser. On WSL no browser opens: copy
+   the URL Claude prints. sbx keeps that login on your host and hands every sandbox a placeholder, so
+   you won't log in again in this or any other sandbox. Using an API key instead? Run
+   `sbx secret set anthropic` before step 4.
+5. **Work with the agent like a colleague on another machine:**
+   - It only sees what you have **committed**. Commit, then run `cs .` (or `cs sync`) to hand it over.
+   - It commits on its own branch. Run `cs fetch` to bring its work over as
+     `sandbox-claude-<folder>/*` branches, then review and merge them as usual.
+   - Need a site it can't reach? `cs domain add <host>`. Need your app's env? `cs secrets import .env`.
+6. **When you're done:** leave the agent as usual. `cs stop` stops the sandbox and `cs rm` deletes it
+   (it fetches the agent's commits first).
+
+The rest of this README covers the details. Read [How it works](#how-it-works) before you trust
+the sandbox with anything sensitive.
+
 ## Install
 
 Linux / macOS:
@@ -28,7 +63,7 @@ specific version.
 Working on cs itself: `uv tool install --editable <checkout>` so edits apply immediately
 (`cs self-update` then refuses and tells you to `git pull` instead).
 
-Requires the `sbx` CLI (Docker Sandboxes, signed in, and a login for your agent: see
+Requires the `sbx` CLI (Docker Sandboxes, signed in; your agent's login is covered in
 [Choosing the agent](#choosing-the-agent)), git with `user.name`/`user.email` set.
 `cs` resolves `git`, `sbx`, `docker` and `gitleaks` once to absolute paths using a `PATH` without
 `.`, empty or relative entries and without the current directory (so a planted `git.exe` in a project
@@ -41,7 +76,8 @@ can't run), and on Windows it needs the real `sbx.exe`: a `.cmd`/`.bat` shim is 
 ```bash
 cs new billing-api                          # ~/workspace/billing-api, git init + first commit, start sandbox
 cs new billing-api --clone <git-url>        # clone on the host instead
-cd ~/workspace/existing-repo && cs          # existing repo: start or re-attach its sandbox (`cs .` works too)
+cs .                                        # this folder: attach to its sandbox, creating it if needed
+cs                                          # same as `cs .`
 cs ~/some/repo                              # same as `cs open ~/some/repo`
 cs open ~/some/repo -- --continue           # a given path; args after -- go to the agent
 cs open -d .                                # create/prepare without attaching
@@ -86,9 +122,14 @@ sandbox keeps its agent (`cs open --agent X` on a sandbox with another agent war
 `cs rebuild --agent X`, which fetches its commits first). Sandboxes recorded before this feature are Claude
 sandboxes. Sandbox names stay `claude-<folder>` for both agents.
 
-**Login (one time, on the host).** The credential stays on your host; the sandbox gets a placeholder that the
-sbx proxy swaps in. Claude: `sbx secret set anthropic`. Copilot: `sbx secret set copilot` (a GitHub
-token with Copilot access). `cs doctor` reports the configured agent and whether that secret exists.
+**Login (one time).** The credential stays on your host; the sandbox gets a placeholder that the
+sbx proxy swaps in. Claude with a Claude account (Team/Enterprise/Pro/Max): log in once inside your first sandbox
+(`/login` in Claude). The sbx proxy intercepts the login, stores the tokens on the host as a global `anthropic`
+secret (`sbx secret ls` shows `oauth configured`) and refreshes them itself, so every sandbox, existing and new,
+is logged in from then on. A Claude login on your host (`~/.claude`) is separate and not used. Claude with an API
+key: `sbx secret set anthropic`. Copilot: `sbx secret set copilot` (a GitHub token with Copilot access).
+`cs doctor` reports the configured agent and whether that secret exists (for Claude, a missing login is only a
+note, since it happens inside the first sandbox).
 
 | | Claude Code | GitHub Copilot CLI |
 |---|---|---|

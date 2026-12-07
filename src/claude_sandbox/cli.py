@@ -1415,10 +1415,12 @@ def doctor() -> None:
     """Check that sbx, git and the kit are set up."""
     ok = True
 
-    def check(label: str, good: bool, detail: str = "") -> None:
+    def check(label: str, good: Optional[bool], detail: str = "") -> None:
+        """good=None is a note: shown with `·`, doesn't fail the check."""
         nonlocal ok
-        ok &= good
-        typer.echo(f"{'✓' if good else '✗'} {label}" + (f"  {detail}" if detail else ""))
+        ok &= good is not False
+        mark = "·" if good is None else ("✓" if good else "✗")
+        typer.echo(f"{mark} {label}" + (f"  {detail}" if detail else ""))
 
     sbx_path = exe.find("sbx")
     has_sbx = sbx_path is not None
@@ -1455,8 +1457,11 @@ def doctor() -> None:
     raise typer.Exit(0 if ok else 1)
 
 
-def agent_login(agent: str) -> tuple[bool, str]:
-    """Is the agent's service secret stored (globally, or for some sandbox)? -> (ok, detail)"""
+def agent_login(agent: str) -> tuple[Optional[bool], str]:
+    """Is the agent's service secret stored (globally, or for some sandbox)? -> (ok, detail)
+
+    ok is None (a note, not a failure) for a Claude login that hasn't happened yet: a Claude account
+    (Pro/Max/Team/Enterprise) logs in inside the first sandbox, and sbx keeps that login for all of them."""
     service = agents.SERVICES[agent]
     try:
         found = any(n == service for _, n in sbx.secret_names())
@@ -1464,6 +1469,9 @@ def agent_login(agent: str) -> tuple[bool, str]:
         return False, f"could not list secrets: {e}"
     if found:
         return True, f"`{service}` secret present"
+    if agent == "claude":
+        return None, ("not logged in yet: run `cs .` in a project and log in inside Claude (`/login`); "
+                      "sbx keeps that login for every sandbox. With an API key: `sbx secret set anthropic`")
     return False, f"no `{service}` secret; run `sbx secret set {service}` once (global; the host keeps the credential)"
 
 

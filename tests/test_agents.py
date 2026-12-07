@@ -217,6 +217,8 @@ def test_doctor_agent_login(monkeypatch):
     assert not ok and "sbx secret set copilot" in detail
     monkeypatch.setattr(sbx, "secret_names", lambda scope=None: {("global", "copilot")})
     assert cli.agent_login("copilot")[0] is True
+    ok, detail = cli.agent_login("claude")  # no anthropic secret yet: a note, not a failure
+    assert ok is None and "/login" in detail and "sbx secret set anthropic" in detail
 
 
 def test_kit_has_agent_neutral_instructions():
