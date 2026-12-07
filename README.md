@@ -30,13 +30,59 @@ one sandbox per project, with a default dev-tools kit and per-project network al
 5. **Work with the agent like a colleague on another machine:**
    - It only sees what you have **committed**. Commit, then run `cs .` (or `cs sync`) to hand it over.
    - It commits on its own branch. Run `cs fetch` to bring its work over as
-     `sandbox-claude-<folder>/*` branches, then review and merge them as usual.
+     `sandbox-claude-<folder>/*` branches, then review and merge them as usual
+     (see [the FAQ](#faq-will-the-agents-branches-clutter-my-repo)).
    - Need a site it can't reach? `cs domain add <host>`. Need your app's env? `cs secrets import .env`.
 6. **When you're done:** leave the agent as usual. `cs stop` stops the sandbox and `cs rm` deletes it
    (it fetches the agent's commits first).
 
 The rest of this README covers the details. Read [How it works](#how-it-works) before you trust
 the sandbox with anything sensitive.
+
+## FAQ: will the agent's branches clutter my repo?
+
+No. The agent works like a teammate on another machine: it commits on a feature branch in its own copy of
+the repo, and you decide what to merge. It never commits to or pushes `main`.
+
+**Branch names stay normal.** The agent names its branches the way your repo already does
+(`feature/<topic>`, `fix/<topic>` ...), with no tool or sandbox prefix. A branch it pushes to GitHub is just
+`feature/login-timeout`.
+
+**`sandbox-claude-<folder>/` only exists on your machine.** It's the git *remote* that `cs fetch` uses, the
+same way `origin/` is GitHub. So `cs fetch` gives you `sandbox-claude-my-repo/feature/login-timeout` next to
+`origin/feature/login-timeout`:
+
+- `git branch` doesn't list them, only `git branch -r` (or your git GUI's remotes section) does.
+- `git push` never sends them to GitHub.
+- Your own branches are never touched.
+
+**Two ways to get the agent's work, pick one:**
+
+- **Pull requests (least to manage).** Run `cs token` once per project (see
+  [How it works](#how-it-works)). The agent pushes its branch to GitHub and opens a PR. Review and merge it
+  like any teammate's PR; turn on *Automatically delete head branches* in the GitHub repo settings and the
+  branch disappears on merge. Nothing to fetch locally.
+- **Locally.** `cs fetch`, then look at and merge what you want:
+  ```bash
+  git log -p main..sandbox-claude-my-repo/feature/login-timeout
+  git merge sandbox-claude-my-repo/feature/login-timeout
+  ```
+
+**Continuing an agent branch yourself?** Create your local branch from the fetched one and push it to GitHub
+once with `-u`; after that a plain `git push` goes to GitHub:
+```bash
+git switch -c feature/login-timeout sandbox-claude-my-repo/feature/login-timeout
+git push -u origin feature/login-timeout
+```
+(A bare `git switch feature/login-timeout` would make the branch track the *sandbox* when only the sandbox has
+it, so a plain `git push` would not go to GitHub.)
+
+**Cleaning up.** Fetched branches stay in your repo after `cs rm` (out of sight, never pushed), so the
+agent's work survives the sandbox. Once you've merged what you want, `cs prune` deletes the fetched branches
+of sandboxes that no longer exist, but only those whose commits are already on one of your branches, tags or
+`origin`; it lists the rest and keeps them. `cs prune --dry-run` shows what it would do, `--force` deletes the
+unmerged ones too (needed after a squash or rebase merge on GitHub, which creates new commits), and
+`--sandbox claude-<folder>` cleans up a sandbox that still exists (`cs fetch` brings its branches back).
 
 ## Install
 
@@ -95,6 +141,7 @@ cs token                                    # let the agent push branches + open
 cs token --rm                               # take that ability away again
 cs sync                                     # push your latest commits to the agent's clone, without attaching
 cs fetch                                    # bring the agent's commits over (sandbox-<name>/* branches)
+cs prune [--dry-run] [--force]              # delete merged fetched branches of removed sandboxes
 cs domain add api.stripe.com                # allow for this project (applied immediately)
 cs domain add internal.example.com --all    # allow for every sandbox
 cs domain add 192.168.1.5 --private         # LAN / loopback / link-local addresses need --private

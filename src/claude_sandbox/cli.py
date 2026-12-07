@@ -801,6 +801,60 @@ def fetch(sandbox: Optional[str] = typer.Argument(None, help="Sandbox name or pr
 
 
 @app.command()
+def prune(
+    path: Path = typer.Argument(Path("."), help="Project directory (default: current)."),
+    sandbox: Optional[str] = typer.Option(None, "--sandbox", help="Only this sandbox's branches (its name, e.g. "
+                                                                  "claude-my-repo, as `cs ls` shows it); it may still exist."),
+    force: bool = typer.Option(False, "--force", help="Also delete branches that aren't merged anywhere."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Only show what would be deleted."),
+) -> None:
+    """Delete branches `cs fetch` brought in from sandboxes that are gone, once they're merged."""
+    project = resolve_project(path, require_repo=True)
+    found = repocopy.fetched_branches(project)
+    if sandbox is not None:
+        sandbox = sandbox.removeprefix("sandbox-") if sandbox.startswith("sandbox-claude-") else sandbox
+        found = {sandbox: found[sandbox]} if sandbox in found else {}
+    else:
+        live = {s.name for s in sbx.list_sandboxes()}
+        for name in sorted(n for n in found if n in live):
+            info(f"Skipping {name}: the sandbox still exists (use --sandbox {name} to prune it anyway)")
+            del found[name]
+    if not found:
+        info("Nothing to prune.")
+        return
+    deleted, kept = 0, []
+    for name, branches in sorted(found.items()):
+        refs: list[str] = []
+        labels: list[str] = []
+        for branch, branch_refs in sorted(branches.items()):
+            if branch == "HEAD":
+                continue
+            label = safe_text(f"{remote_name(name)}/{branch}")
+            if force or all(repocopy.is_kept_elsewhere(project, r) for r in branch_refs):
+                refs += branch_refs
+                labels.append(label)
+            else:
+                kept.append(label)
+        if refs:  # its symbolic HEAD may point at a deleted branch; `cs fetch` recreates it
+            refs.append(f"refs/remotes/{remote_name(name)}/HEAD")
+        if refs and not dry_run:
+            try:
+                repocopy.delete_refs(project, refs)
+            except repocopy.CopyError as e:
+                die(f"{e}\n(branches of {name} may be partly deleted; re-run `cs prune` to finish)")
+        for label in labels:  # only reported once actually deleted
+            typer.echo(f"{'would delete' if dry_run else 'deleted'}  {label}")
+        deleted += len(labels)
+    verb = "Would delete" if dry_run else "Deleted"
+    info(f"{verb} {deleted} {'' if force else 'merged '}branch(es)")
+    if kept:
+        warn(f"kept {len(kept)} branch(es) with commits that aren't on any of your branches, tags or origin "
+             "(a squash- or rebase-merged PR counts as not merged):")
+        typer.echo("\n".join(f"  {k}" for k in kept), err=True)
+        info("Merge what you need; `cs prune --force` deletes the rest.")
+
+
+@app.command()
 def stop(sandbox: Optional[str] = typer.Argument(None, help="Sandbox name or project path (default: current dir).")) -> None:
     """Stop a sandbox (it can be resumed with `cs`)."""
     sbx.exec_("stop", target(sandbox)[0])

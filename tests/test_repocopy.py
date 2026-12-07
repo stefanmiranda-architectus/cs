@@ -259,3 +259,90 @@ def test_fetch_keeps_branches_named_head_and_drops_only_the_symbolic_ref(project
     branches = repocopy.fetch_sandbox(project, copy, "box")
     assert "sandbox-box/topic/HEAD" in branches
     assert "sandbox-box/HEAD" not in branches
+
+
+def _fake_fetch(project: Path, name: str, branches: dict[str, str]) -> None:
+    """Simulate what `cs fetch` leaves: both ref forms per branch, plus the remote's symbolic HEAD."""
+    for branch, rev in branches.items():
+        run(project, "update-ref", f"refs/remotes/sandbox-{name}/{branch}", rev)
+        run(project, "update-ref", f"refs/sandboxes/{name}/{branch}", rev)
+    run(project, "symbolic-ref", f"refs/remotes/sandbox-{name}/HEAD", f"refs/remotes/sandbox-{name}/main")
+
+
+def _commit_on(project: Path, branch: str, fname: str) -> str:
+    run(project, "switch", "-q", "-c", branch)
+    (project / fname).write_text(fname, encoding="utf-8")
+    run(project, "add", fname)
+    run(project, "commit", "-q", "-m", fname)
+    rev = run(project, "rev-parse", "HEAD")
+    run(project, "switch", "-q", "main")
+    run(project, "branch", "-q", "-D", branch)  # the commit now only lives in the fetched refs
+    return rev
+
+
+def test_fetched_branches_and_merge_check(project):
+    main = run(project, "rev-parse", "main")
+    work = _commit_on(project, "tmp-work", "w.txt")
+    _fake_fetch(project, "claude-proj", {"main": main, "fix/login": work})
+    run(project, "update-ref", "refs/remotes/sandbox-unrelated/main", main)  # not a cs sandbox: ignored
+    found = repocopy.fetched_branches(project)
+    assert set(found) == {"claude-proj"}
+    assert set(found["claude-proj"]) == {"main", "fix/login", "HEAD"}
+    assert sorted(found["claude-proj"]["fix/login"]) == ["refs/remotes/sandbox-claude-proj/fix/login",
+                                                         "refs/sandboxes/claude-proj/fix/login"]
+    assert repocopy.is_kept_elsewhere(project, "refs/remotes/sandbox-claude-proj/main")
+    # only in sandbox refs (both forms): not merged, even though another sandbox ref has it
+    assert not repocopy.is_kept_elsewhere(project, "refs/remotes/sandbox-claude-proj/fix/login")
+    assert not repocopy.is_kept_elsewhere(project, "refs/sandboxes/claude-proj/fix/login")
+    run(project, "update-ref", "refs/remotes/origin/fix/login", work)  # pushed to GitHub: kept there
+    assert repocopy.is_kept_elsewhere(project, "refs/sandboxes/claude-proj/fix/login")
+
+
+def test_delete_refs_removes_symref_not_its_target(project):
+    main = run(project, "rev-parse", "main")
+    _fake_fetch(project, "claude-proj", {"main": main})
+    repocopy.delete_refs(project, ["refs/remotes/sandbox-claude-proj/HEAD"])
+    assert run(project, "rev-parse", "refs/remotes/sandbox-claude-proj/main") == main
+    assert "HEAD" not in repocopy.fetched_branches(project)["claude-proj"]
+
+
+def test_cs_prune(project, monkeypatch):
+    from typer.testing import CliRunner
+    from claude_sandbox import cli, sbx
+
+    main = run(project, "rev-parse", "main")
+    work = _commit_on(project, "tmp-work", "w.txt")
+    _fake_fetch(project, "claude-gone", {"main": main, "fix/login": work})
+    _fake_fetch(project, "claude-live", {"main": main})
+    monkeypatch.setattr(sbx, "list_sandboxes", lambda: [sbx.Sandbox("claude-live", "running", [])])
+    refs = lambda: run(project, "for-each-ref", "--format=%(refname)", "refs/remotes", "refs/sandboxes").split()
+    before = refs()
+    runner = CliRunner()
+
+    r = runner.invoke(cli.app, ["prune", str(project), "--dry-run"])
+    assert r.exit_code == 0, r.output
+    assert "would delete  sandbox-claude-gone/main" in r.output and "sandbox-claude-gone/fix/login" in r.output
+    assert "Skipping claude-live" in r.output
+    assert refs() == before
+
+    r = runner.invoke(cli.app, ["prune", str(project)])
+    assert r.exit_code == 0, r.output
+    left = refs()
+    # merged main (and the HEAD pointing at it) went; unmerged fix/login (both forms) stays; live sandbox untouched
+    assert "refs/remotes/sandbox-claude-gone/main" not in left and "refs/sandboxes/claude-gone/main" not in left
+    assert {"refs/remotes/sandbox-claude-gone/fix/login", "refs/sandboxes/claude-gone/fix/login"} <= set(left)
+    assert "refs/remotes/sandbox-claude-gone/HEAD" not in left
+    head = subprocess.run(["git", "-C", str(project), "symbolic-ref", "-q", "refs/remotes/sandbox-claude-gone/HEAD"],
+                          capture_output=True, text=True)
+    assert head.returncode != 0  # no dangling symbolic ref left behind (for-each-ref wouldn't show one)
+    assert "refs/remotes/sandbox-claude-live/main" in left
+    assert "--force" in r.output
+
+    r = runner.invoke(cli.app, ["prune", str(project), "--force"])
+    assert r.exit_code == 0, r.output
+    assert not any("claude-gone" in x for x in refs())
+
+    r = runner.invoke(cli.app, ["prune", str(project), "--sandbox", "sandbox-claude-live"])  # remote form works too
+    assert r.exit_code == 0, r.output
+    assert refs() == []
+    assert run(project, "rev-parse", "main") == main  # your branches are never touched

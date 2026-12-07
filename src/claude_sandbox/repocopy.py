@@ -172,3 +172,40 @@ def fetch_sandbox(project: Path, copy: Path, sandbox: str) -> list[str]:
     head = f"{prefix}{remote}/HEAD"  # only the symbolic ref; a branch may legitimately be named x/HEAD
     out = git(project, "for-each-ref", "--format=%(refname)", f"{prefix}{remote}/").stdout.splitlines()
     return [r[len(prefix):] for r in out if r != head]
+
+
+def fetched_branches(project: Path) -> dict[str, dict[str, list[str]]]:
+    """What `cs fetch` left in a project: {sandbox: {branch: [refs]}}. Each branch has up to two refs,
+    refs/remotes/sandbox-<name>/<branch> and refs/sandboxes/<name>/<branch>. The symbolic
+    refs/remotes/sandbox-<name>/HEAD is listed under the branch name "HEAD"."""
+    out = git(project, "for-each-ref", "--format=%(refname)", "refs/remotes/", "refs/sandboxes/").stdout
+    found: dict[str, dict[str, list[str]]] = {}
+    for ref in out.splitlines():
+        if ref.startswith("refs/remotes/sandbox-"):
+            rest = ref[len("refs/remotes/sandbox-"):]
+        elif ref.startswith("refs/sandboxes/"):
+            rest = ref[len("refs/sandboxes/"):]
+        else:
+            continue
+        name, sep, branch = rest.partition("/")
+        # cs names every sandbox claude-<folder>[-hash]; leave any other `sandbox-*` remote alone
+        if name.startswith("claude-") and sep and branch:
+            found.setdefault(name, {}).setdefault(branch, []).append(ref)
+    return found
+
+
+def is_kept_elsewhere(project: Path, ref: str) -> bool:
+    """Is every commit of ref also on one of your branches, tags or other remotes (origin ...)?
+    Fetched sandbox refs themselves don't count. A squash or rebase merge on GitHub creates new
+    commits, so such a branch counts as not merged."""
+    r = git(project, "rev-list", "-n", "1", ref, "--not", "--exclude=sandbox-*", "--remotes",
+            "--branches", "--tags")
+    return r.returncode == 0 and not r.stdout.strip()
+
+
+def delete_refs(project: Path, refs: list[str]) -> None:
+    """Delete refs (symbolic ones themselves, not their targets). Raises CopyError."""
+    for ref in refs:
+        r = git(project, "update-ref", "--no-deref", "-d", ref)
+        if r.returncode != 0:
+            raise CopyError(f"could not delete {ref}: {r.stderr.strip()}")
