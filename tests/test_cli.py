@@ -580,3 +580,32 @@ def test_open_permission_mode_flag(cfg, tmp_path, monkeypatch):
     assert runner.invoke(cli.app, ["open", "--permission-mode", "plan"]).exit_code == 0
     assert runner.invoke(cli.app, ["open"]).exit_code == 0
     assert calls == ["plan", None]  # validation happens in launch (see test_bad_permission_mode_fails_before_creating)
+
+
+def test_sync_hands_over_then_fetches(cfg, tmp_path, monkeypatch):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    subprocess.run(["git", "-C", str(proj), "init", "-q"], check=True)
+    monkeypatch.setattr(cli, "resolve_project", lambda p, **kw: proj)
+    monkeypatch.setattr(sbx, "name_for", lambda p: "claude-proj")
+    monkeypatch.setattr(sbx, "get", lambda n: sbx.Sandbox(n, "running", []))
+    monkeypatch.setattr(config, "sandbox_record", lambda n: {"mode": "clone", "copy": str(tmp_path / "copy"),
+                                                             "project": str(proj), "agent": "claude"})
+    monkeypatch.setattr(cli, "warn_uncommitted", lambda p: None)
+    calls = []
+    monkeypatch.setattr(cli, "sync_clone", lambda n, p, c: calls.append("sync"))
+
+    def fetched(name, restart=False):
+        calls.append(("fetch", restart))
+        return ["sandbox-claude-proj/fix/login"]
+    monkeypatch.setattr(cli, "fetch_from_sandbox", fetched)
+    r = runner.invoke(cli.app, ["sync"])
+    assert r.exit_code == 0, r.output
+    assert calls == ["sync", ("fetch", False)]  # hand over first; never restart (keeps an open session alive)
+    assert "sandbox-claude-proj/fix/login" in r.output
+
+    def broken(name, restart=False):
+        raise cli.FetchError("daemon down")
+    monkeypatch.setattr(cli, "fetch_from_sandbox", broken)
+    r = runner.invoke(cli.app, ["sync"])
+    assert r.exit_code != 0 and "fetching the agent's commits failed" in r.output and "daemon down" in r.output

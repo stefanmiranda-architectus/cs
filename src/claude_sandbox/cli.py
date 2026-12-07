@@ -763,7 +763,7 @@ def ls() -> None:
 
 @app.command("sync")
 def sync_cmd(path: Path = typer.Argument(Path("."), help="Project directory (default: current).")) -> None:
-    """Sync the clean copy with your project and fast-forward the agent's clone, without attaching."""
+    """Both directions, without attaching: hand your commits to the agent, then fetch the agent's commits."""
     project = resolve_project(path, require_repo=True)
     name = sbx.name_for(project)
     if not sbx.get(name):
@@ -776,6 +776,11 @@ def sync_cmd(path: Path = typer.Argument(Path("."), help="Project directory (def
         die(f"{name} is a --mount sandbox: it uses your folder directly, there is nothing to sync")
     warn_uncommitted(project)
     sync_clone(name, project, Path(rec["copy"]))
+    try:
+        branches = fetch_from_sandbox(name)  # no restart: an open agent session keeps running
+    except FetchError as e:
+        die(f"fetching the agent's commits failed: {e}\n(the hand-over above still happened as reported)")
+    report_fetched(name, branches)
 
 
 @app.command()
@@ -788,6 +793,11 @@ def fetch(sandbox: Optional[str] = typer.Argument(None, help="Sandbox name or pr
         branches = fetch_from_sandbox(name)
     except FetchError as e:
         die(str(e))
+    report_fetched(name, branches)
+
+
+def report_fetched(name: str, branches: list[str]) -> None:
+    """Print what `cs fetch` / `cs sync` brought over, with an example of how to use it."""
     if not branches:
         info("The sandbox has no branches yet.")
         return

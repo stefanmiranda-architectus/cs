@@ -32,6 +32,7 @@ one sandbox per project, with a default dev-tools kit and per-project network al
    - It commits on its own branch. Run `cs fetch` to bring its work over as
      `sandbox-claude-<folder>/*` branches, then review and merge them as usual
      (see [the FAQ](#faq-will-the-agents-branches-clutter-my-repo)).
+   - `cs sync` does both at once, from your project folder: hands your commits over, then fetches the agent's.
    - Need a site it can't reach? `cs domain add <host>`. Need your app's env? `cs secrets import .env`.
 6. **When you're done:** leave the agent as usual. `cs stop` stops the sandbox and `cs rm` deletes it
    (it fetches the agent's commits first).
@@ -139,7 +140,7 @@ cs secrets ls | cs secrets rm KEY
 
 cs token                                    # let the agent push branches + open PRs (repo-scoped token)
 cs token --rm                               # take that ability away again
-cs sync                                     # push your latest commits to the agent's clone, without attaching
+cs sync                                     # both ways, without attaching: your commits in, the agent's out
 cs fetch                                    # bring the agent's commits over (sandbox-<name>/* branches)
 cs prune [--dry-run] [--force]              # delete merged fetched branches of removed sandboxes
 cs domain add api.stripe.com                # allow for this project (applied immediately)
@@ -211,7 +212,7 @@ HEAD follows your current branch), and for an existing sandbox it then runs `git
 inside it: if the agent's checked-out branch has a matching `host/<branch>` and its working tree is
 clean, it is **fast-forwarded** to your commits; if you and the agent have both committed
 (diverged), nothing is changed and `cs` tells you to ask the agent to merge or rebase. `cs sync`
-does the same without attaching. The agent commits on a branch inside the sandbox and you pull its work with `cs fetch` (git
+does the same without attaching, then also runs `cs fetch` (without ending an open agent session). The agent commits on a branch inside the sandbox and you pull its work with `cs fetch` (git
 remote `sandbox-<name>`; `cs` starts the sandbox first, since sbx removes that remote while it
 is stopped), then review and merge as you would a colleague's branch. Fetching treats the sandbox as untrusted:
 every object is verified (`transfer.fsckObjects`), submodules are never fetched, `FETCH_HEAD` isn't written, the
