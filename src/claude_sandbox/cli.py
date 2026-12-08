@@ -16,7 +16,7 @@ from typing import List, Optional
 import typer
 from typer.core import TyperGroup
 
-from . import __version__, agents, config, exe, mounts, repocopy, sbx, scan as scanner, envsecrets as secrets
+from . import __version__, agents, config, exe, mounts, repocopy, sbx, scan as scanner, tools, envsecrets as secrets
 from .gitutil import current_branch, git, has_commits, repo_root
 
 
@@ -60,6 +60,9 @@ app.add_typer(secrets_app, name="secrets")
 mount_app = typer.Typer(help="Show gitignored project folders (e.g. test output) to the sandbox, read-only.",
                         pretty_exceptions_show_locals=False)
 app.add_typer(mount_app, name="mount")
+tools_app = typer.Typer(help="Add extra tools (a stack like dotnet, Debian packages, a team kit) to a project's sandbox.",
+                        pretty_exceptions_show_locals=False)
+app.add_typer(tools_app, name="tools")
 
 AGENT_OPTION = typer.Option(None, "--agent", help="Coding agent for a NEW sandbox: claude or copilot "
                                                    "(default: `agent` in config.toml, else claude).")
@@ -614,7 +617,8 @@ def create(name: str, project: Path, mount: bool, agent: str) -> None:
         target_args = ["--clone", str(copy), *mount_specs(project)]
     if mount and read_mounts(project):
         warn("--mount: the whole folder is already visible to the sandbox; `cs mount` folders don't apply")
-    args = agents.create_args(agent, name, config.KIT_DIR, target_args)
+    args = agents.create_args(agent, name, config.KIT_DIR, target_args,
+                              [d for _, d in tool_kits(project)])
     info(f"Creating {agents.label(agent)} sandbox {name} for {project} (first run installs tools; a few minutes)")
     try:
         sbx.run(*args)
@@ -647,6 +651,55 @@ def mount_specs(project: Path) -> list[str]:
         except mounts.MountError as e:
             warn(f"not mounting {rel}/: {e}")
     return specs
+
+
+def load_tools(project: Path) -> tools.Listing:
+    """The project's tool list; says so when it skips lines (a rewrite would drop them)."""
+    try:
+        listing = tools.load(project)
+    except tools.ToolsError as e:
+        warn(f"{_show(str(e))}; no extra tools are added")
+        return tools.Listing()
+    for line in listing.skipped:
+        warn(f"ignoring malformed line in {tools.tools_file(project)}: {_show(line)}")
+    return listing
+
+
+def read_tools(project: Path) -> list[str]:
+    return load_tools(project).entries
+
+
+def tool_kits(project: Path) -> list[tuple[str, Path]]:
+    """(entry, kit directory) for the project's extra tools; ones that can't be used now (missing,
+    changed since they were added, ...) are skipped with a warning."""
+    listing = load_tools(project)
+    out = []
+    for entry in listing.entries:
+        try:
+            out.append((entry, tools.resolve(project, entry, listing.pins)))
+        except tools.ToolsError as e:
+            warn(f"not adding {_show(entry)}: {_show(str(e))}")
+    return out
+
+
+def warn_pending_tools(name: str, project: Path, legacy: bool) -> None:
+    """Say which of the project's extra tools its existing sandbox doesn't have yet."""
+    entries = read_tools(project)
+    if not entries:
+        return
+    if legacy:
+        warn(f"{name} is from an older cs; extra tools ({', '.join(map(_show, entries))}) are installed "
+             "after `cs rebuild`")
+        return
+    try:
+        present = sbx.kits(name)
+    except sbx.SbxError as e:
+        warn(f"could not check {name}'s tools: {_show(str(e))}")
+        return
+    pending = [e for e in entries if not tools.applied(present, e)]
+    if pending:
+        names = ", ".join(_show(e) for e in pending)
+        warn(f"{names} not in {name} yet: run `cs tools add {_show(pending[0])}` to add now, or `cs rebuild`")
 
 
 def link_mounts(name: str, project: Path) -> None:
@@ -731,6 +784,8 @@ def launch(path: Path, agent_args: list[str], attach: bool = True, mount: bool =
         sync_clone(name, project, Path(rec["copy"]))
     if mode == "clone":
         link_mounts(name, project)
+    if box:
+        warn_pending_tools(name, project, legacy=rec is None)
     sync_domains(name, project)
     ensure_registry_denies(name, project)
     if not attach:
@@ -899,6 +954,197 @@ def mount_rm(folder: str = typer.Argument(..., help="The folder, as `cs mount ls
     mode, workspaces = _mount_status(project)
     if mode == "clone" and mounts.applied(workspaces, rel):
         info("The running sandbox still has it (read-only) until `cs rebuild`.")
+
+
+# ---- extra tools ---------------------------------------------------------------------
+
+def _show(value: str) -> str:
+    """Printable form of text from outside (list file, sbx output): control and invisible characters
+    are escaped; ordinary punctuation, paths and non-ASCII letters stay readable."""
+    return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\u{ord(c):04x}"
+                   for c in value)
+
+
+def _tools_status(project: Path) -> tuple[Optional[str], Optional[list[str]]]:
+    """(the project's sandbox mode or None if it has none, that sandbox's kits or None if unknown)."""
+    name = sbx.name_for(project)
+    if not sbx.get(name):
+        return None, None
+    try:
+        return mode_of(name), sbx.kits(name)
+    except sbx.SbxError as e:
+        warn(f"could not read {name}'s kits: {_show(str(e))}")
+        return mode_of(name), None
+
+
+def _validate_kit(entry: str) -> None:
+    """Refuse a custom kit directory that `sbx kit validate` rejects."""
+    r = sbx.run("kit", "validate", entry, capture=True, check=False)
+    if r.returncode != 0:
+        msg = _show((r.stderr or r.stdout or "").strip())
+        die(f"{_show(entry)} is not a valid kit:\n{msg}")
+
+
+def _print_network(entry: str, d: Path) -> None:
+    hosts = tools.network_hosts(d)
+    if not hosts:
+        info(f"{_show(entry)} asks for no network access.")
+        return
+    for phase in ("install", "runtime"):
+        names = [h for ph, h in hosts if ph == phase]
+        if names:
+            info(f"{_show(entry)} allows network access ({phase}): {', '.join(_show(h) for h in names)}")
+
+
+@tools_app.command("add")
+def tools_add(
+    entries: list[str] = typer.Argument(..., metavar="TOOL...", help="A stack name (e.g. dotnet), apt:<package>, "
+                                                                      "or the path of a kit directory."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Don't ask before restarting the sandbox."),
+) -> None:
+    """Add tools to this project's sandbox: a ready-made stack, Debian packages (apt:name), or a kit directory."""
+    project, name = _project(Path("."))
+    try:
+        parsed = list(dict.fromkeys(tools.parse(a) for a in entries))
+        listing = tools.load(project)
+        for line in listing.skipped:
+            warn(f"ignoring malformed line in {tools.tools_file(project)}: {_show(line)}")
+        current, pins = list(listing.entries), dict(listing.pins)
+        dirs: dict[str, Path] = {}
+        new_pins: dict[str, str] = {}
+        for e in parsed:
+            dirs[e] = tools.kit_dir(e)
+            if tools.kind(e) == "custom":
+                tools.check_custom(project, e)
+                new_pins[e] = tools.kit_hash(dirs[e])
+    except tools.ToolsError as e:
+        die(_show(str(e)))
+    for e, h in new_pins.items():
+        if pins.get(e) != h:
+            _validate_kit(e)
+    new = [e for e in parsed if e not in current]
+    changed = [e for e in new_pins if e in current and pins.get(e) != new_pins[e]]
+    pins.update(new_pins)
+    if new or changed:
+        tools.write(project, [*current, *new], pins)
+    for e in new:
+        info(f"Added {_show(e)} for {project}.")
+    for e in changed:
+        info(f"Updated the recorded checksum of {_show(e)}.")
+    for e in parsed:
+        if e not in new and e not in changed:
+            info(f"{_show(e)} is already in the list for {project}.")
+        _print_network(e, dirs[e])
+        if tools.kind(e) == "custom":
+            info("A custom kit can run commands in the sandbox and open network access; review it like code.")
+    mode, present = _tools_status(project)
+    if mode is None:
+        info("The tools are installed when the sandbox is created (`cs`).")
+        return
+    if present is None:
+        info(f"Couldn't tell what {name} already has, so not touching it. Run `cs rebuild` to apply.")
+        return
+    pending = [e for e in parsed if not tools.applied(present, e)]
+    if not pending:
+        info(f"{', '.join(_show(e) for e in parsed)} already in {name}; nothing to do.")
+        return
+    if mode != "clone":
+        if mode == "legacy":
+            info(f"{name} is from an older cs: fetch its commits yourself first (git fetch {remote_name(name)}), "
+                 "then run `cs rebuild` to install the tools.")
+        else:
+            info("Run `cs rebuild` to install the tools in the --mount sandbox.")
+        return
+    if not _interactive():
+        info(f"Not in a terminal, so not touching {name}. Run `cs tools add` again in one, or `cs rebuild`.")
+        return
+    if not yes and not typer.confirm(
+            f"Add {', '.join(_show(e) for e in pending)} to {name} now? This recreates its container: the "
+            "agent's checkout, commits and login are kept, but a running agent session ends", default=False):
+        info("Not applied; run `cs tools add` again later, or `cs rebuild`.")
+        return
+    done: list[str] = []
+    failed: list[str] = []
+    attempted = False
+    for e in pending:
+        try:
+            d = tools.resolve(project, e, pins)
+        except tools.ToolsError as ex:
+            warn(f"not adding {_show(e)}: {_show(str(ex))}")
+            failed.append(e)
+            continue
+        attempted = True
+        r = sbx.run("kit", "add", name, str(d), check=False)  # attached to the terminal: sbx may ask to approve
+        if r.returncode != 0:
+            warn(f"`sbx kit add` failed for {_show(e)}")
+            failed.append(e)
+            break
+        done.append(e)
+    failed += [e for e in pending if e not in done and e not in failed]
+    if attempted:
+        # the sandbox's git daemon (cs fetch) is dead after a kit add until the sandbox was stopped once
+        if sbx.run("stop", name, capture=True, check=False).returncode != 0:
+            warn(f"could not stop {name}; `cs fetch` may not work until you run `cs stop`")
+    if done:
+        info(f"Added {', '.join(_show(e) for e in done)} to {name}; `cs` starts it again.")
+    if failed:
+        warn(f"not added to {name}: {', '.join(_show(e) for e in failed)}. Run `cs rebuild` to apply them.")
+
+
+@tools_app.command("ls")
+def tools_ls(path: Path = typer.Argument(Path("."), help="Project directory (default: current).")) -> None:
+    """List the base tools, this project's added tools and the ready-made stacks."""
+    project = resolve_project(path)
+    try:
+        entries = tools.read(project)
+    except tools.ToolsError as e:
+        die(_show(str(e)))
+    mode, present = _tools_status(project)
+    typer.echo("Base tools (every sandbox)")
+    typer.echo("  Python 3 (uv, pipx), Node.js/npm (TypeScript), git, gh, AWS CLI, Azure CLI, jq, ripgrep, fd, Docker")
+    typer.echo("\nAdded to this project")
+    for e in entries:
+        if mode is None:
+            state = "sandbox not created yet"
+        elif present is None:
+            state = "unknown (could not read the sandbox's kits)"
+        elif tools.applied(present, e):
+            state = "in sandbox"
+        else:
+            state = f"not yet: `cs tools add {_show(e)}` or `cs rebuild`"
+        typer.echo(f"  {_show(e)}  {state}")
+    for k in present or []:
+        e = tools.entry_of(k)
+        if e and e not in entries:
+            typer.echo(f"  {_show(e)}  removed from list but still in sandbox until `cs rebuild`")
+    if not entries and not any(tools.entry_of(k) for k in present or []):
+        typer.echo("  (none)")
+    typer.echo("\nReady-made stacks")
+    for key, display in tools.stacks().items():
+        typer.echo(f"  {_show(key)}  {_show(display)}: `cs tools add {_show(key)}`")
+    typer.echo("  apt:<package>  any Debian package: `cs tools add apt:graphviz`")
+
+
+@tools_app.command("rm")
+def tools_rm(entry: str = typer.Argument(..., help="The entry, as `cs tools ls` shows it.")) -> None:
+    """Take a tool off this project's list (an installed one goes with the next `cs rebuild`)."""
+    project, name = _project(Path("."))
+    try:
+        listing = tools.load(project)
+    except tools.ToolsError as e:
+        die(_show(str(e)))
+    for line in listing.skipped:
+        warn(f"dropping malformed line from {tools.tools_file(project)}: {_show(line)}")
+    found = tools.find_entry(listing.entries, entry)
+    if found is None:
+        die(f"{_show(entry.strip())} isn't in the list for {project} (see `cs tools ls`)")
+    tools.write(project, [e for e in listing.entries if e != found],
+                {e: h for e, h in listing.pins.items() if e != found})
+    info(f"Removed {_show(found)} for {project}.")
+    _, present = _tools_status(project)
+    if present is not None and tools.applied(present, found):
+        info(f"It is still installed in {name}, and its network rules stay too: sbx can't remove a kit from a "
+             "sandbox. `cs rebuild` takes it out (for clone sandboxes it fetches the agent's commits first).")
 
 
 # ---- lifecycle ----------------------------------------------------------------
@@ -1691,6 +1937,7 @@ def doctor() -> None:
             check("sbx daemon reachable", False, str(e))
     check("git on PATH", exe.find("git") is not None, exe.find("git") or "")
     check("kit present", (config.KIT_DIR / "dev-tools.yaml").exists(), str(config.KIT_DIR))
+    check("stacks present", bool(tools.stacks()), ", ".join(tools.stacks()))
     config.ensure()
     check("config dir", True, str(config.CONFIG_DIR))
     check("cache dir", True, str(config.cache_dir()))

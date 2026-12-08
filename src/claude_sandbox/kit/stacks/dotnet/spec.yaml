@@ -1,0 +1,28 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: mixin
+displayName: .NET SDK (C#, F#)
+version: "1.0.0"
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      install:
+        allow:
+          # ICU from Debian; the SDK from Microsoft's install script
+          - deb.debian.org
+          - security.debian.org
+          - dhi.io
+          - dot.net
+          - builds.dotnet.microsoft.com
+      runtime:
+        allow:
+          # NuGet packages
+          - api.nuget.org:443
+          - globalcdn.nuget.org:443
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: sh -c 'set -e; command -v dotnet >/dev/null && exit 0; ok=; for i in 1 2 3 4 5 6; do if apt-get -o DPkg::Lock::Timeout=60 update && pkg=$(apt-cache search --names-only "^libicu[0-9]+$" | cut -d" " -f1 | sort -V | tail -n1) && [ -n "$pkg" ] && apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends "$pkg"; then ok=1; break; fi; sleep 5; done; [ -n "$ok" ] || { echo "could not install ICU" >&2; exit 1; }; curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh; bash /tmp/dotnet-install.sh --channel LTS --install-dir /usr/share/dotnet; ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet; rm -f /tmp/dotnet-install.sh; dotnet --version'
+          description: Install the .NET SDK (LTS)

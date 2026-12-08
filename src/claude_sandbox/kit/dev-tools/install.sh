@@ -77,7 +77,8 @@ mkdir -p /tmp/awscli-install
 
 unzip -q /tmp/awscliv2.zip -d /tmp/awscli-install
 
-/tmp/awscli-install/aws/install
+# --update: this hook runs again whenever sbx recreates the container (e.g. `sbx kit add`).
+/tmp/awscli-install/aws/install --update
 
 # --------------------------------------------------
 # 5. Azure CLI

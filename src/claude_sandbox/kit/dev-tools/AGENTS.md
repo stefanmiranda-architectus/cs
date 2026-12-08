@@ -44,6 +44,10 @@ to run.
   `docker compose up -d` / `down` yourself when a task needs them. Services are
   reached on `localhost`. Docker Hub pulls are allowed, but registries
   (Docker Hub, npm) are download-only: pushes and publishes are blocked.
+- You can't install system packages or SDKs yourself (no network access to package
+  servers). If a task needs a tool that is missing, tell the developer to run
+  `cs tools add <stack>` (e.g. `dotnet`) or `cs tools add apt:<package>` on their host.
+  It keeps your work, but restarts your session.
 
 ## Network
 Outbound network is deny-by-default. Allowed: PyPI, npm registry, GitHub,

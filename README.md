@@ -141,6 +141,11 @@ cs secrets import .env                      # per variable: broker / dev value /
 cs secrets ls | cs secrets rm KEY
 cs mount add data                           # show a gitignored folder to the sandbox, read-only + live
 cs mount ls | cs mount rm data              # (new or removed folders apply from the next `cs rebuild`)
+cs tools ls                                 # base tools, this project's extra tools, ready-made stacks
+cs tools add dotnet                         # a ready-made stack (C#, F#, NuGet)
+cs tools add apt:graphviz apt:jq            # Debian packages
+cs tools add ../our-kit                     # a team-maintained kit directory (outside the project)
+cs tools rm dotnet                          # take it off the list (an installed one needs `cs rebuild`)
 
 cs token                                    # let the agent push branches + open PRs (repo-scoped token)
 cs token --rm                               # take that ability away again
@@ -341,6 +346,9 @@ IP ranges (shorter than /16 for IPv4, /48 for IPv6) are refused, and so are loop
 (RFC 1918, `100.64/10`, ULA) and unspecified addresses and `*.local`-style names, which reach your host or LAN,
 unless you pass `--private` to `cs domain add`.
 
+Tools added with `cs tools` bring their own network rules (the dotnet stack allows NuGet at runtime,
+for example). `cs tools add` prints the hosts a kit allows, and they stay allowed until the next `cs rebuild`.
+
 **Registries are download-only.** For every sandbox `cs` adds deny rules for `POST`, `PUT`, `PATCH`
 and `DELETE` on `registry-1.docker.io` and `registry.npmjs.org`: pulls and `npm install` work,
 publishing doesn't. Note that `npm audit` uses POST and is blocked too. This **fails closed**: if a deny
@@ -357,7 +365,59 @@ sandbox a filesystem root, your home directory (or any parent of it), anything c
 config directory, and paths containing newlines.
 
 **Limitations.** Submodules and LFS aren't handled specially. The kit installs the AWS CLI from a
-download that isn't signature-verified.
+download that isn't signature-verified. The same goes for the .NET SDK (`cs tools add dotnet`), which
+comes from Microsoft's install script.
+
+### Extra tools (cs tools)
+
+Every sandbox has the base tools: Python 3 with uv, Node.js/npm with TypeScript, git, gh, the AWS
+and Azure CLIs, jq, ripgrep and fd. The agent can't install anything else itself: the sandbox
+can't reach Debian or Microsoft download servers. You add tools on your host, per project:
+
+- **Stacks** are ready-made and ship with `cs`. `cs tools add dotnet` gives C# and F# (.NET SDK,
+  NuGet). `cs tools ls` lists them.
+- **`apt:`** installs Debian packages: `cs tools add apt:graphviz apt:postgresql-client`.
+- **Team kits** are directories with a `spec.yaml`, kept **outside** the project (a shared folder or
+  a separate repo), so the agent's commits can't change what runs in its sandbox: `cs tools add ../our-kit`.
+  `cs` checks it with `sbx kit validate`, prints the hosts it allows and records a checksum of its
+  files. If the kit changes later, `cs` skips it with a warning until you review it and run
+  `cs tools add` again. A minimal one:
+
+  ```yaml
+  # syntax=docker/sandbox-kit:3
+  schemaVersion: "3"
+  kind: mixin
+  displayName: Our tools
+  version: "1.0.0"
+  capabilities:
+    - type: com.docker.sandbox/network-policy@1
+      config:
+        install:
+          allow:
+            - deb.debian.org
+            - security.debian.org
+            - dhi.io
+    - type: com.docker.sandbox/lifecycle@1
+      config:
+        install:
+          - command: sh -c 'apt-get update && apt-get install -y --no-install-recommends make'
+  ```
+
+  A kit can open network access and run commands in the sandbox, so review team kits like code.
+
+You don't need a kit for language packages: the agent installs pip/uv packages (PyPI), npm
+packages and, with the dotnet stack, NuGet packages itself. Kits are for SDKs and system programs.
+Other download sites (conda, Hugging Face, ...) need `cs domain add`.
+
+The list is kept in `projects/<folder>-<hash>.tools`. A new sandbox gets all of it. If the
+sandbox already exists, `cs tools add` installs the tool right away (`sbx kit add`) and stops the
+sandbox once, so `cs` starts it again. This keeps the agent's checkout, commits and login, but it
+**ends a running agent session**, so `cs` asks first (default: no). It needs a terminal (sbx asks you
+to approve new network access); otherwise run `cs rebuild`.
+
+sbx can't remove a kit. `cs tools rm` takes a tool off the list; an installed one goes away with
+the next `cs rebuild` (which fetches the agent's commits first), and its network rules go with it.
+Every `cs` launch tells you if the list has tools the sandbox doesn't have yet.
 
 ## Configuration (`~/.config/claude-sandbox/`, or `$CS_CONFIG_DIR`)
 
@@ -369,6 +429,8 @@ download that isn't signature-verified.
 | `projects/<folder>-<hash>.env.json` | Plain/dev env values for one project (mode 600; Windows: profile ACLs) |
 | `projects/<folder>-<hash>.env` | Generated from the JSON for `sbx run --env-file` |
 | `projects/<folder>-<hash>.mounts` | Read-only folders for one project (`cs mount`), one relative path per line |
+| `projects/<folder>-<hash>.tools` | Extra tools for one project (`cs tools`): a stack name, `apt:<package>` or a kit directory per line |
+| `kits/apt-<package>/` | Kits `cs` generates for `apt:` tools |
 | `state.json` | `rules`: which rules `cs` applied (so removals can be revoked); `sandboxes`: project, mode, copy and agent per sandbox (`.bak` = previous version) |
 
 `config.toml` also has `scan_on_create = true`. `$CS_CONFIG_DIR` (absolute) overrides

@@ -92,6 +92,19 @@ def get(name: str) -> Sandbox | None:
     return next((s for s in list_sandboxes() if s.name == name), None)
 
 
+def kits(name: str) -> list[str]:
+    """The kits a sandbox has (paths or refs, as given to `sbx create` / `sbx kit add`)."""
+    out = run("inspect", name, "--format", "json", capture=True).stdout
+    try:
+        data = json.loads(out or "null")
+    except ValueError as e:
+        raise SbxError(f"unexpected output from sbx inspect {name}: {e}") from e
+    found = data.get("kits") if isinstance(data, dict) else None
+    if not isinstance(found, list):
+        raise SbxError(f"sbx inspect {name} didn't list the sandbox's kits")
+    return [k for k in found if isinstance(k, str)]
+
+
 def _same_path(a: str, b: Path) -> bool:
     try:
         return os.path.normcase(os.path.realpath(a)) == os.path.normcase(str(b))

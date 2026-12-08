@@ -52,9 +52,14 @@ def label(agent: str) -> str:
     return LABELS.get(agent, agent)
 
 
-def create_args(agent: str, name: str, kit: Path, target: list[str]) -> list[str]:
-    """`sbx create` arguments; `target` is the workspace part (e.g. ['--clone', copy] or [project])."""
-    args = ["create", agent, "--kit", str(kit), "--name", name]
+def create_args(agent: str, name: str, kit: Path, target: list[str],
+                extra_kits: list[Path] | None = None) -> list[str]:
+    """`sbx create` arguments; `target` is the workspace part (e.g. ['--clone', copy] or [project]);
+    `extra_kits` are the project's `cs tools` kits, added after the dev-tools kit."""
+    args = ["create", agent, "--kit", str(kit)]
+    for k in extra_kits or []:
+        args += ["--kit", str(k)]
+    args += ["--name", name]
     if agent == "copilot":
         for k, v in COPILOT_ENV.items():
             args += ["--env", f"{k}={v}"]
