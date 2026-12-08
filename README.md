@@ -142,7 +142,7 @@ cs secrets ls | cs secrets rm KEY
 cs mount add data                           # show a gitignored folder to the sandbox, read-only + live
 cs mount ls | cs mount rm data              # (new or removed folders apply from the next `cs rebuild`)
 cs tools ls                                 # base tools, this project's extra tools, ready-made stacks
-cs tools add dotnet                         # a ready-made stack (C#, F#, NuGet)
+cs tools add dotnet                         # a ready-made stack (C#, NuGet)
 cs tools add apt:graphviz apt:jq            # Debian packages
 cs tools add ../our-kit                     # a team-maintained kit directory (outside the project)
 cs tools rm dotnet                          # take it off the list (an installed one needs `cs rebuild`)
@@ -374,7 +374,7 @@ Every sandbox has the base tools: Python 3 with uv, Node.js/npm with TypeScript,
 and Azure CLIs, jq, ripgrep and fd. The agent can't install anything else itself: the sandbox
 can't reach Debian or Microsoft download servers. You add tools on your host, per project:
 
-- **Stacks** are ready-made and ship with `cs`. `cs tools add dotnet` gives C# and F# (.NET SDK,
+- **Stacks** are ready-made and ship with `cs`. `cs tools add dotnet` gives C# (.NET SDK,
   NuGet). `cs tools ls` lists them.
 - **`apt:`** installs Debian packages: `cs tools add apt:graphviz apt:postgresql-client`.
 - **Team kits** are directories with a `spec.yaml`, kept **outside** the project (a shared folder or
