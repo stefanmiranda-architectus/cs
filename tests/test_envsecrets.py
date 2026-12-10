@@ -722,3 +722,37 @@ def test_tokenhelper_reports_expires_in_only_when_asked(tmp_path, monkeypatch, c
     assert th.main([_cfg_file(tmp_path)]) == 0
     c = capsys.readouterr()
     assert c.out == "TOK" and "expires_in=600" in c.err
+
+
+def test_agent_note_lists_names_hosts_and_how_never_values(cfg, tmp_path, monkeypatch):
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    monkeypatch.setattr(s, "brokered", lambda name: [
+        s.Brokered("AZURE_ACCESS_TOKEN", ["api.powerbi.com"], "sbx-cs-PLACEHOLDER1", "command", "/x/python -I -m ...", "45m"),
+        s.Brokered("STRIPE_KEY", ["api.stripe.com"], "sbx-cs-PLACEHOLDER2"),
+    ])
+    s.write_env(proj, {"LOG_LEVEL": "debug", "DB_URL": "postgres://localhost/db"})
+    s.write_imports(proj, {"AZURE_CLIENT_SECRET": {"how": "t", "token_var": "AZURE_ACCESS_TOKEN", "fp": "x"}})
+    note = s.agent_note("claude-proj", proj)
+    assert "`AZURE_ACCESS_TOKEN`: OAuth access token for api.powerbi.com" in note
+    assert "Authorization: Bearer $AZURE_ACCESS_TOKEN" in note and "never expiring" in note
+    assert "Made from `AZURE_CLIENT_SECRET`" in note
+    assert "`STRIPE_KEY`: secret for api.stripe.com" in note
+    assert "`DB_URL`, `LOG_LEVEL`" in note
+    assert "PLACEHOLDER" not in note and "postgres://" not in note and "python" not in note
+
+    monkeypatch.setattr(s, "brokered", lambda name: [])
+    s.write_env(proj, {})
+    assert "No brokered credentials" in s.agent_note("claude-proj", proj)
+
+
+def test_write_agent_note_writes_as_root_via_stdin(cfg, tmp_path, monkeypatch):
+    from claude_sandbox import cli
+    calls = []
+    monkeypatch.setattr(s, "agent_note", lambda name, project: "NOTE\n")
+    monkeypatch.setattr(cli.sbx, "run", lambda *a, **k: calls.append((a, k)) or
+                        __import__("subprocess").CompletedProcess(a, 0, "", ""))
+    cli.write_agent_note("claude-proj", tmp_path)
+    (args, kw), = calls
+    assert args[:5] == ("exec", "-i", "-u", "root", "claude-proj") and kw["input_"] == "NOTE\n"
+    assert s.AGENT_NOTE in args[-1]

@@ -518,6 +518,44 @@ def broker_token(sandbox: str, token_var: str, source_var: str, hosts: list[str]
     return not same
 
 
+AGENT_NOTE = "/etc/cs-agent/env-vars.md"
+
+
+def agent_note(sandbox: str, project: Path) -> str:
+    """What the agent needs to use the project's credentials: variable names, hosts and how to send them.
+    Never values or placeholders. Names are validated env names and hosts validated hostnames."""
+    try:
+        brokered_now = brokered(sandbox)
+    except sbx.SbxError:
+        brokered_now = []
+    sources = {r.get("token_var"): k for k, r in read_imports(project).items() if r.get("how") == "t"}
+    lines = ["# Environment variables for this project's APIs (written by cs at session start)", "",
+             "Names and hosts only, never values. Brokered variables hold placeholders: the sandbox proxy",
+             "swaps in the real value only in HTTP request **headers** (not URLs or bodies), and only on",
+             "requests to the listed hosts. Use them as-is; never print them or try to recover the real values.",
+             ""]
+    if not brokered_now:
+        lines.append("No brokered credentials are set up for this project.")
+    for b in sorted(brokered_now, key=lambda b: b.env):
+        hosts = ", ".join(b.hosts) or "(no hosts)"
+        if b.kind == "command":
+            src = sources.get(b.env)
+            lines.append(f"- `{b.env}`: OAuth access token for {hosts}. Send `Authorization: Bearer ${b.env}`. "
+                         "The developer's host refreshes the real token; the placeholder never changes, so "
+                         "treat it as never expiring and don't request tokens yourself."
+                         + (f" (Made from `{src}`, which is not available to you.)" if src else ""))
+        else:
+            lines.append(f"- `{b.env}`: secret for {hosts}. Send it unchanged in a request header (for example "
+                         "`Authorization: Bearer ...` or `X-Api-Key`), as the API expects.")
+    env_names = sorted(k for k in read_env(project) if not is_reserved(k))
+    if env_names:
+        lines += ["", "Plain environment variables the developer set (real or dev values): "
+                  + ", ".join(f"`{k}`" for k in env_names) + "."]
+    lines += ["", "If a credential you need isn't listed, ask the developer to run `cs secrets import .env` "
+              "on their host (and restart your session with `cs`)."]
+    return "\n".join(lines) + "\n"
+
+
 def run_args(sandbox: str, project: Path) -> list[str]:
     """Extra `sbx run` flags: the project's env file and brokered placeholders."""
     args: list[str] = []

@@ -730,6 +730,20 @@ def link_mounts(name: str, project: Path) -> None:
         warn(f"could not link the mounted folders into {name}'s checkout; they are under {mounts.BASE}/")
 
 
+def write_agent_note(name: str, project: Path) -> None:
+    """Tell the agent which credential variables it has (names and hosts only), in a root-owned file it
+    can read but not change. Best effort: a failure only costs the agent the hint."""
+    try:
+        text = secrets.agent_note(name, project)
+    except config.ConfigError:
+        return
+    r = sbx.run("exec", "-i", "-u", "root", name, "sh", "-c",
+                f'umask 022; mkdir -p "$(dirname {secrets.AGENT_NOTE})" && cat > {secrets.AGENT_NOTE}',
+                capture=True, check=False, input_=text)
+    if r.returncode != 0:
+        warn(f"could not write the credentials note for the agent ({secrets.AGENT_NOTE})")
+
+
 def run_argv(name: str, project: Path, agent: str, user_args: list[str],
              claude_mode: Optional[str] = None) -> list[str]:
     """The `sbx run` arguments (without the sbx executable) that attach to the sandbox."""
@@ -785,6 +799,7 @@ def launch(path: Path, agent_args: list[str], attach: bool = True, mount: bool =
         sync_clone(name, project, Path(rec["copy"]))
     if mode == "clone":
         link_mounts(name, project)
+    write_agent_note(name, project)
     if box:
         warn_pending_tools(name, project, legacy=rec is None)
     sync_domains(name, project)

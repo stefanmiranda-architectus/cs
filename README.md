@@ -358,6 +358,10 @@ the refresh time (default `45m`). Then it fetches a token once to check the sett
   value in responses, so a host that echoes requests back would reveal it. This holds for secrets too.
 - If the secret in the file changes, the next `cs secrets import` asks again. Press Enter through the
   prompts (they default to your earlier answers) and it just updates the secret.
+- The agent doesn't have to guess variable names: at every session start `cs` writes
+  `/etc/cs-agent/env-vars.md` in the sandbox (read-only to the agent), listing each brokered variable,
+  the hosts it works for and how to send it, plus the names of plain variables. Names and hosts only,
+  never values or placeholders.
 - `cs secrets ls` shows these as `token`. `cs secrets rm` takes the token's name or the original
   variable's name, and also deletes the token file. `cs rm` and `cs rebuild` delete the sandbox's token files and token records, so the
   next import asks about those variables afresh. On Windows token mode is untested.

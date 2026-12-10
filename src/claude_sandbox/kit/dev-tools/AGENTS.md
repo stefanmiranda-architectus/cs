@@ -62,5 +62,8 @@ the policy, and never ask for broad wildcards.
 - Never read, print or transmit secrets (.env files, keys, tokens, credentials).
   Some environment variables hold placeholders that the proxy swaps for real values;
   use them normally, but never try to recover the real values.
+- `/etc/cs-agent/env-vars.md` lists the project's environment variables for APIs: their names, the
+  hosts each works for and how to send it (names and hosts only, no values). Read it
+  before asking the developer which variable holds a key or token.
 - Do not run `terraform plan/apply/destroy`, force-push, delete branches, or merge PRs.
 - Merging is the developer's job. Never push `main`/`master`.
