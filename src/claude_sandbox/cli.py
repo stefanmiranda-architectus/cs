@@ -1252,13 +1252,15 @@ def report_fetched(name: str, project: Path, before: dict[str, str], merged: Opt
 
 
 # Files that can make your machine run something when you open, build, test or enter the project
-# (direnv, editor/agent/devcontainer config, hooks, package scripts, build files). A heuristic, matched
-# case-insensitively on the path and on the file name.
+# (direnv, editor/devcontainer config, hooks, package scripts, build files). A heuristic, matched
+# case-insensitively on the path and on the file name. Agent instruction files (CLAUDE.md, AGENTS.md,
+# .claude/, .mcp.json) aren't listed: they only matter to an agent run outside a sandbox, and with cs
+# every agent runs inside one.
 _RUNS_CODE = (
     ".envrc", ".vscode/*", ".idea/*", ".devcontainer/*", ".husky/*", ".githooks/*", ".github/*",
     ".pre-commit-config.yaml", "lefthook.yml", ".npmrc", ".yarnrc*", "package.json",
     "makefile", "gnumakefile", "*.mk", "justfile", "taskfile.y*ml", "*.sh", "*.ps1", "*.bat", "*.cmd",
-    ".claude/*", ".mcp.json", "claude.md", "agents.md", ".cursor/*",
+    ".cursor/*",
     "pyproject.toml", "setup.py", "setup.cfg", "conftest.py", "tox.ini", "noxfile.py",
     "*.csproj", "*.fsproj", "*.sln", "*.props", "*.targets", "nuget.config", ".config/dotnet-tools.json",
     "build.rs", ".cargo/*", "build.gradle*", "pom.xml", ".mise.toml", "mise.toml", ".tool-versions",

@@ -572,5 +572,7 @@ def test_runs_code_is_case_insensitive():
     from claude_sandbox import cli
 
     assert cli._runs_code("makefile") and cli._runs_code("GNUmakefile") and cli._runs_code(".ENVRC")
-    assert cli._runs_code(".claude/settings.json") and cli._runs_code("src/App/App.csproj")
+    assert cli._runs_code("src/App/App.csproj")
     assert not cli._runs_code("src/app.py") and not cli._runs_code("README.md")
+    # agent instructions: only an agent outside the sandbox would act on them
+    assert not any(cli._runs_code(p) for p in ("CLAUDE.md", "AGENTS.md", ".claude/settings.json", ".mcp.json"))

@@ -236,7 +236,7 @@ uncommitted changes or files git doesn't track (such as a gitignored `.env`), or
 `.gitattributes`, `.lfsconfig` or `.gitmodules` (they control what git runs on checkout). It puts the
 agent's files in your working tree without a review step, so it prints the `git log -p` to review
 and the `git reset --keep` to undo, and warns when the agent changed files that can run code on your
-machine when you open, build or test the project (`.envrc`, `.vscode/`, `.claude/`, `package.json`,
+machine when you open, build or test the project (`.envrc`, `.vscode/`, `package.json`,
 `Makefile`, `*.csproj`, ...; a heuristic, not a guarantee). `cs fetch` alone never changes your branches.
 
 The agent commits on a branch inside the sandbox and you pull its work with `cs fetch` (git
