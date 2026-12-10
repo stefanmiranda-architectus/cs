@@ -10,8 +10,12 @@ Two places a value can go:
 
 from __future__ import annotations
 
+import functools
+import hashlib
+import hmac
 import json
 import math
+import secrets as _random
 import os
 import re
 from dataclasses import dataclass
@@ -46,9 +50,9 @@ def _closing_quote(text: str, quote: str) -> int:
     return -1
 
 
-def parse_dotenv(text: str, on_warning: Warner = None) -> list[tuple[str, str]]:
+def parse_dotenv(text: str, on_warning: Warner = None, skipped: Optional[set[str]] = None) -> list[tuple[str, str]]:
     """Parse dotenv text. Splits on "\\n" only. Multi-line values and PEM blocks are skipped
-    (with a warning naming only the key); values are never reported."""
+    (with a warning naming only the key, and the key added to `skipped`); values are never reported."""
     def warn(msg: str) -> None:
         if on_warning:
             on_warning(msg)
@@ -69,6 +73,8 @@ def parse_dotenv(text: str, on_warning: Warner = None) -> list[tuple[str, str]]:
             i += 1
             if m:
                 warn(f"{m.group(1)}: multi-line value skipped")
+                if skipped is not None:
+                    skipped.add(m.group(1))
             continue
         if not m:
             continue
@@ -84,6 +90,8 @@ def parse_dotenv(text: str, on_warning: Warner = None) -> list[tuple[str, str]]:
                     if j >= 0:
                         break
                 warn(f"{key}: multi-line value skipped")
+                if skipped is not None:
+                    skipped.add(key)
                 continue
             value = body[1:1 + end]
             if quote == '"':
@@ -190,6 +198,69 @@ def write_env(project: Path, values: dict[str, str]) -> None:
     text = env_file_text(project, values)  # validates before anything is written
     _write_private(env_json(project), json.dumps(values, indent=2, sort_keys=True) + "\n", backup=True)
     _write_private(env_file(project), text)
+
+
+# ---- what earlier imports decided ---------------------------------------------------
+# projects/<key>.imports.json: per variable, a keyed fingerprint (HMAC-SHA256) of the value it had in
+# the .env file, what was chosen (b/d/p/s) and which file it came from. Lets a re-import skip what
+# hasn't changed without storing brokered values. The key sits next to it in the config dir, so this
+# only protects against the imports file leaking on its own (env.json there holds plain values anyway).
+
+def imports_file(project: Path) -> Path:
+    return config.project_file(project).with_suffix(".imports.json")
+
+
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _fingerprint_key() -> bytes:
+    return _load_key(config.CONFIG_DIR / "fingerprint.key")
+
+
+@functools.cache
+def _load_key(f: Path) -> bytes:
+    """Created once (exclusively, so two first runs can't end up with different keys), then read.
+    Raises config.ConfigError if it can't be read or created, or is malformed."""
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    except OSError as e:
+        raise config.ConfigError(f"can't create {f}: {e}") from e
+    else:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(_random.token_hex(32) + "\n")
+    try:
+        text = f.read_text(encoding="utf-8").strip()
+    except OSError as e:
+        raise config.ConfigError(f"can't read {f}: {e}") from e
+    if not _HEX64.fullmatch(text):
+        raise config.ConfigError(f"{f} is malformed; delete it (the next `cs secrets import` then asks "
+                                 "about every variable again)")
+    return bytes.fromhex(text)
+
+
+def hosts_id(hosts: list[str]) -> str:
+    return ",".join(sorted(h.lower() for h in hosts))
+
+
+def fingerprint(key: str, value: str) -> str:
+    return hmac.new(_fingerprint_key(), f"{key}\0{value}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def read_imports(project: Path) -> dict[str, dict[str, str]]:
+    try:
+        data = json.loads(imports_file(project).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}  # missing or unreadable: everything is simply asked again
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): {str(a): str(b) for a, b in v.items()} for k, v in data.items() if isinstance(v, dict)}
+
+
+def write_imports(project: Path, data: dict[str, dict[str, str]]) -> None:
+    _write_private(imports_file(project), json.dumps(data, indent=2, sort_keys=True) + "\n")
 
 
 # ---- brokered secrets ---------------------------------------------------------------

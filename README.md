@@ -144,6 +144,7 @@ cs ports 8000 5433:5432                     # reach sandbox ports from your host
 
 cs scan [--files]                           # look for secrets in git history (what a sandbox receives)
 cs secrets import .env                      # per variable: broker / dev value / pass / skip
+                                            # (again after editing it: asks only about new/changed ones)
 cs secrets ls | cs secrets rm KEY
 cs mount add data                           # show a gitignored folder to the sandbox, read-only + live
 cs mount ls | cs mount rm data              # (new or removed folders apply from the next `cs rebuild`)
@@ -329,6 +330,18 @@ Variables whose names would break the sandbox or hijack its credentials (`GH_TOK
 DNS hostnames (no wildcards, IPs, CIDR ranges or ports). Multi-line values and PEM blocks in a `.env` are skipped. **On Windows** there is
 no mode 600: the file's privacy relies on your user profile's ACLs.
 
+**Changed your `.env`? Run `cs secrets import .env` again.** It only asks about variables that are new,
+whose value changed, or that the sandbox no longer has the way you chose. Your earlier choices (skip
+included) are remembered, so to change how an unchanged variable is handled, use `--all` (asks about
+every one) or `cs secrets rm KEY` first. When you re-broker a key, Enter keeps its current hosts.
+Variables you deleted or emptied in the file, and ones with no record of where they came from, are
+offered for removal (default: no); ones imported from another file are left alone. A value that became
+multi-line can't be imported: `cs` says so, and the sandbox keeps the old value.
+To tell what changed without storing brokered values, `cs` keeps a keyed fingerprint (HMAC-SHA256) of each
+imported value in `projects/<folder>-<hash>.imports.json`; the key is `fingerprint.key` next to it in
+the config dir (so it only helps if the imports file leaks on its own). As always, restart the session
+(`cs`) for changes to reach the agent.
+
 ### Read-only folders (test data and other output)
 
 Gitignored files never reach the sandbox, so the agent can't see, say, test-run output your tools
@@ -446,6 +459,8 @@ Every `cs` launch tells you if the list has tools the sandbox doesn't have yet.
 | `projects/<folder>-<hash>.txt` | Domains for one project, keyed by its full path |
 | `projects/<folder>-<hash>.env.json` | Plain/dev env values for one project (mode 600; Windows: profile ACLs) |
 | `projects/<folder>-<hash>.env` | Generated from the JSON for `sbx run --env-file` |
+| `projects/<folder>-<hash>.imports.json` | Per variable: a keyed fingerprint of the imported value, what you chose, which file (so a re-import asks only about changes) |
+| `fingerprint.key` | Key for those fingerprints (mode 600) |
 | `projects/<folder>-<hash>.mounts` | Read-only folders for one project (`cs mount`), one relative path per line |
 | `projects/<folder>-<hash>.tools` | Extra tools for one project (`cs tools`): a stack name, `apt:<package>` or a kit directory per line |
 | `kits/apt-<package>/` | Kits `cs` generates for `apt:` tools |

@@ -127,3 +127,159 @@ def test_env_refuses_newlines_and_skips_reserved(cfg, tmp_path):
 def test_read_env_falls_back_to_old_env_file(cfg, tmp_path):
     s.env_file(tmp_path).write_text("# project: x\nA=1\nB=x=y\n", encoding="utf-8")
     assert s.read_env(tmp_path) == {"A": "1", "B": "x=y"}
+
+
+# ---- cs secrets import, run again ----------------------------------------------------
+
+@pytest.fixture
+def importer(cfg, tmp_path, monkeypatch):
+    """`cs secrets import` against a fake sbx secret store; returns (run, store, proj)."""
+    from typer.testing import CliRunner
+
+    from claude_sandbox import cli
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    store: dict[str, tuple[str, list[str]]] = {}  # env -> (value, hosts)
+    monkeypatch.setattr(cli, "_existing_sandbox", lambda p: (proj, "claude-proj"))
+    monkeypatch.setattr(s, "brokered", lambda name: [s.Brokered(k, h, f"ph-{k}") for k, (v, h) in store.items()])
+    monkeypatch.setattr(s, "broker", lambda name, k, v, hosts: store.__setitem__(k, (v, hosts)))
+    monkeypatch.setattr(s, "unbroker", lambda name, b: store.pop(b.env, None))
+    monkeypatch.setattr(cli, "reconcile", lambda scope, desired: [])
+    runner = CliRunner()
+
+    def run(text: str, answers: str, *extra: str):
+        (proj / ".env").write_text(text, encoding="utf-8")
+        r = runner.invoke(cli.app, ["secrets", "import", str(proj / ".env"), *extra], input=answers)
+        assert r.exit_code == 0, r.output
+        return r.output
+
+    return run, store, proj
+
+
+def test_reimport_asks_only_about_new_and_changed(importer):
+    run, store, proj = importer
+    out = run("API_KEY=sk-abcdefghijklmnopqrstuvwx\nLOG_LEVEL=debug\nDB_PASSWORD=hunter2hunter2\n",
+              "b\napi.example.com\np\ns\n")
+    assert store["API_KEY"] == ("sk-abcdefghijklmnopqrstuvwx", ["api.example.com"])
+    assert s.read_env(proj) == {"LOG_LEVEL": "debug"}
+    raw = s.imports_file(proj).read_text(encoding="utf-8")
+    assert "sk-abc" not in raw and "hunter2" not in raw  # fingerprints only, never values
+
+    # same file plus one new variable: only the new one is asked about
+    out = run("API_KEY=sk-abcdefghijklmnopqrstuvwx\nLOG_LEVEL=debug\nDB_PASSWORD=hunter2hunter2\nNEW_FLAG=1\n", "p\n")
+    assert "NEW_FLAG" in out and "API_KEY:" not in out and "LOG_LEVEL:" not in out
+    assert "kept as they were: API_KEY, LOG_LEVEL, DB_PASSWORD" in out
+    assert s.read_env(proj) == {"LOG_LEVEL": "debug", "NEW_FLAG": "1"}
+
+    # a changed key is asked again; Enter keeps its current hosts
+    out = run("API_KEY=sk-NEWNEWNEWNEWNEWNEWNEWNEWNEW\nLOG_LEVEL=debug\nDB_PASSWORD=hunter2hunter2\nNEW_FLAG=1\n",
+              "b\n\n")
+    assert "API_KEY: looks secret (currently brokered)" in out and "Enter keeps them" in out
+    assert store["API_KEY"] == ("sk-NEWNEWNEWNEWNEWNEWNEWNEWNEW", ["api.example.com"])
+
+    # removed from the sandbox behind cs's back (cs secrets rm / sbx): asked again
+    del store["API_KEY"]
+    out = run("API_KEY=sk-NEWNEWNEWNEWNEWNEWNEWNEWNEW\nLOG_LEVEL=debug\nDB_PASSWORD=hunter2hunter2\nNEW_FLAG=1\n",
+              "b\napi.example.com\n")
+    assert "API_KEY: looks secret\n" in out and "API_KEY" in store
+
+    # --all asks about everything again
+    out = run("API_KEY=sk-NEWNEWNEWNEWNEWNEWNEWNEWNEW\nLOG_LEVEL=debug\nDB_PASSWORD=hunter2hunter2\nNEW_FLAG=1\n",
+              "s\np\ns\np\n", "--all")
+    assert all(f"{k}:" in out for k in ("API_KEY", "LOG_LEVEL", "DB_PASSWORD", "NEW_FLAG"))
+
+
+def test_reimport_offers_to_remove_what_the_file_dropped(importer):
+    run, store, proj = importer
+    run("API_KEY=sk-abcdefghijklmnopqrstuvwx\nLOG_LEVEL=debug\nOLD=x\n", "b\napi.example.com\np\np\n")
+    # dev values are fingerprinted from the .env value, not the dev value
+    run("API_KEY=sk-abcdefghijklmnopqrstuvwx\nLOG_LEVEL=debug\nOLD=x\nDB_URL=postgres://u:p@prod/db\n",
+        "d\npostgres://localhost/db\n")
+    out = run("API_KEY=sk-abcdefghijklmnopqrstuvwx\nLOG_LEVEL=debug\nOLD=x\nDB_URL=postgres://u:p@prod/db\n", "")
+    assert "DB_URL:" not in out and s.read_env(proj)["DB_URL"] == "postgres://localhost/db"
+
+    # API_KEY and OLD dropped from the file: asked (default no), one removed, one kept
+    out = run("LOG_LEVEL=debug\nDB_URL=postgres://u:p@prod/db\n", "y\n\n")
+    assert "API_KEY is brokered in the sandbox but no longer in .env. Remove it?" in out
+    assert "OLD is set in the sandbox but no longer in .env" in out
+    assert "API_KEY" not in store and s.read_env(proj).get("OLD") == "x"
+
+    # a variable imported from another file is never offered for removal by this one
+    other = proj / ".env.test"
+    other.write_text("TEST_ONLY=1\n", encoding="utf-8")
+    from typer.testing import CliRunner
+    from claude_sandbox import cli
+    r = CliRunner().invoke(cli.app, ["secrets", "import", str(other)], input="p\n")
+    assert r.exit_code == 0, r.output
+    out = run("LOG_LEVEL=debug\nDB_URL=postgres://u:p@prod/db\n", "\n")
+    assert "TEST_ONLY" not in out
+
+
+def test_fingerprint_is_keyed_and_stable(cfg):
+    a = s.fingerprint("K", "v")
+    assert a == s.fingerprint("K", "v") and a != s.fingerprint("K", "w") and a != s.fingerprint("J", "v")
+    import hashlib
+    assert a != hashlib.sha256(b"K\0v").hexdigest()  # not guessable without the key file
+
+
+def test_reimport_never_silently_keeps_an_emptied_or_multiline_variable(importer, capsys):
+    run, store, proj = importer
+    run("API_KEY=sk-abcdefghijklmnopqrstuvwx\nTLS=abc\n", "b\napi.example.com\np\n")
+    # API_KEY emptied (revoked), TLS turned into a multi-line value
+    (proj / ".env").write_text('API_KEY=\nTLS="line1\nline2"\nOTHER=1\n', encoding="utf-8")
+    from typer.testing import CliRunner
+    from claude_sandbox import cli
+    r = CliRunner().invoke(cli.app, ["secrets", "import", str(proj / ".env")], input="p\ny\n")
+    assert r.exit_code == 0, r.output
+    assert "API_KEY is brokered in the sandbox but empty in .env. Remove it?" in r.output
+    assert "API_KEY" not in store
+    assert "TLS now has a multi-line value" in r.output and "TLS is set" not in r.output
+    assert s.read_env(proj)["TLS"] == "abc"
+
+
+def test_reimport_notices_changes_made_outside_cs(importer):
+    run, store, proj = importer
+    text = "API_KEY=sk-abcdefghijklmnopqrstuvwx\nLOG_LEVEL=debug\n"
+    run(text, "b\napi.example.com\np\n")
+    # hosts changed with sbx directly, and the passed value edited in the env file
+    store["API_KEY"] = (store["API_KEY"][0], ["other.example.com"])
+    s.write_env(proj, {"LOG_LEVEL": "trace"})
+    out = run(text, "b\napi.example.com\np\n")
+    assert "API_KEY: looks secret (currently brokered)" in out and "LOG_LEVEL: looks like plain config" in out
+    assert store["API_KEY"][1] == ["api.example.com"] and s.read_env(proj)["LOG_LEVEL"] == "debug"
+
+
+def test_reimport_failed_rebroker_says_the_key_is_gone(importer, monkeypatch):
+    from claude_sandbox import sbx as sbxmod
+    run, store, proj = importer
+    text = "API_KEY=sk-abcdefghijklmnopqrstuvwx\n"
+    run(text, "b\napi.example.com\n")
+
+    def failing(name, k, v, hosts):
+        store.pop(k, None)  # the real broker() unbrokers first
+        raise sbxmod.SbxError("daemon hiccup")
+    monkeypatch.setattr(s, "broker", failing)
+    out = run("API_KEY=sk-CHANGEDCHANGEDCHANGEDCHANGED\n", "b\n\n")
+    assert "daemon hiccup" in out and "API_KEY is not brokered now" in out
+
+
+def test_secrets_rm_makes_the_next_import_ask_again(importer):
+    from typer.testing import CliRunner
+    from claude_sandbox import cli
+    run, store, proj = importer
+    run("LOG_LEVEL=debug\n", "p\n")
+    r = CliRunner().invoke(cli.app, ["secrets", "rm", "LOG_LEVEL"])
+    assert r.exit_code == 0, r.output
+    assert "LOG_LEVEL" not in s.read_imports(proj)
+    assert "LOG_LEVEL: looks like plain config" in run("LOG_LEVEL=debug\n", "p\n")
+
+
+def test_malformed_fingerprint_key_stops_the_import(importer, cfg):
+    run, store, proj = importer
+    (cfg / "fingerprint.key").write_text("not hex", encoding="utf-8")
+    from typer.testing import CliRunner
+    from claude_sandbox import cli
+    (proj / ".env").write_text("LOG_LEVEL=debug\n", encoding="utf-8")
+    r = CliRunner().invoke(cli.app, ["secrets", "import", str(proj / ".env")], input="p\n")
+    assert r.exit_code != 0 and "fingerprint.key is malformed" in r.output

@@ -1796,9 +1796,13 @@ def _existing_sandbox(project: Path) -> tuple[Path, str]:
     return path, name
 
 
-def _ask_hosts(key: str) -> list[str]:
+def _ask_hosts(key: str, current: Optional[list[str]] = None) -> list[str]:
     while True:
-        raw = typer.prompt(f"  Exact host(s) {key} is sent to, comma-separated (e.g. api.stripe.com)")
+        if current:
+            raw = typer.prompt(f"  Exact host(s) {key} is sent to, comma-separated (Enter keeps them)",
+                               default=", ".join(current))
+        else:
+            raw = typer.prompt(f"  Exact host(s) {key} is sent to, comma-separated (e.g. api.stripe.com)")
         try:
             hosts = [config.validate_hostname(h) for h in raw.split(",") if h.strip()]
             if hosts:
@@ -1811,6 +1815,7 @@ def _ask_hosts(key: str) -> list[str]:
 def secrets_import(
     env_path: Path = typer.Argument(Path(".env"), help="dotenv file to import (default: .env)."),
     project: Path = typer.Option(Path("."), "--project", "-p", help="Project directory (default: current)."),
+    ask_all: bool = typer.Option(False, "--all", help="Also ask about variables unchanged since the last import."),
 ) -> None:
     """Go through a .env file and decide, per variable, how the sandbox gets it.
 
@@ -1821,24 +1826,64 @@ def secrets_import(
     skip:   leave it out.
     Values are never printed. Gitignored .env files don't enter clone-mode sandboxes,
     so this is how the app inside gets its environment.
+
+    Run it again after editing the .env: only new and changed variables are asked about
+    (--all asks about every one), and variables you removed from the file are offered for removal.
     """
     try:
-        _secrets_import(env_path, project)
+        _secrets_import(env_path, project, ask_all)
     except sbx.SbxError as e:
         die(str(e))
 
 
-def _secrets_import(env_path: Path, project: Path) -> None:
+def _secrets_import(env_path: Path, project: Path, ask_all: bool = False) -> None:
     path, name = _existing_sandbox(project)
-    env_path = env_path if env_path.is_absolute() else (Path.cwd() / env_path)
+    env_path = (env_path if env_path.is_absolute() else (Path.cwd() / env_path)).resolve()
     if not env_path.is_file():
         die(f"{env_path} not found")
-    entries = secrets.parse_dotenv(env_path.read_text(encoding="utf-8", errors="replace"), on_warning=warn)
+    unreadable: set[str] = set()
+    entries = secrets.parse_dotenv(env_path.read_text(encoding="utf-8", errors="replace"), on_warning=warn,
+                                   skipped=unreadable)
     if not entries:
         die(f"no variables found in {env_path}")
+    try:
+        _secrets_import_entries(env_path, path, name, entries, unreadable, ask_all)
+    except config.ConfigError as e:
+        die(str(e))
+    except OSError as e:
+        die(f"could not save: {e}")
+
+
+def _secrets_import_entries(env_path: Path, path: Path, name: str, entries: list[tuple[str, str]],
+                            unreadable: set[str], ask_all: bool) -> None:
     env = secrets.read_env(path)
-    already = {b.env for b in secrets.brokered(name)}
+    current = {b.env: b.hosts for b in secrets.brokered(name)}
+    already = set(current)
+    imports = secrets.read_imports(path)
+    source = str(env_path)
+    kept: list[str] = []
     hosts_added: list[str] = []
+
+    def unchanged(key: str, value: str) -> bool:
+        """Same value as when it was last imported, and the sandbox still has what was chosen then."""
+        rec = imports.get(key)
+        if not rec or rec.get("fp") != secrets.fingerprint(key, value):
+            return False
+        how = rec.get("how")
+        if how == "b":
+            return key in already and key not in env and rec.get("hosts") == secrets.hosts_id(current[key])
+        if how == "p":
+            return env.get(key) == value and key not in already
+        if how == "d":
+            return key in env and key not in already
+        return how == "s" and key not in already and key not in env
+
+    def remember(key: str, value: str, how: str, hosts: Optional[list[str]] = None) -> None:
+        imports[key] = {"fp": secrets.fingerprint(key, value), "how": how, "src": source}
+        if hosts is not None:
+            imports[key]["hosts"] = secrets.hosts_id(hosts)
+        secrets.write_imports(path, imports)  # right away: an interrupted import keeps what was decided
+
     labels = {"secret": "looks secret", "connection": "URL with credentials, can't be brokered",
               "plain": "looks like plain config", "empty": "empty"}
     for key, value in entries:
@@ -1847,6 +1892,9 @@ def _secrets_import(env_path: Path, project: Path) -> None:
             continue
         kind = secrets.classify(key, value)
         if kind == "empty":
+            continue  # an emptied variable that's still set is offered for removal below
+        if not ask_all and unchanged(key, value):
+            kept.append(key)
             continue
         choices = {"secret": "b/d/p/s", "connection": "d/p/s", "plain": "p/d/s"}[kind]
         default = {"secret": "b", "connection": "d", "plain": "p"}[kind]
@@ -1857,21 +1905,31 @@ def _secrets_import(env_path: Path, project: Path) -> None:
             choice = typer.prompt(f"  [b]roker [d]ev value [p]ass as-is [s]kip ({choices})",
                                   default=default).strip().lower()[:1]
         if choice == "s":
+            remember(key, value, "s")
             continue
+        original = value  # what's in the .env file; a dev value replaces `value` below
         if choice == "p" and kind != "plain":
             if not typer.confirm("  Pass the real value? The agent and anything in the sandbox can read it", default=False):
                 continue
         if choice == "b":
-            hosts = _ask_hosts(key)
+            hosts = _ask_hosts(key, current.get(key))
             try:
                 secrets.broker(name, key, value, hosts)
             except sbx.SbxError as e:
                 warn(str(e))
+                # broker() removes the old secret first: say so, and see what's really there now
+                current = {b.env: b.hosts for b in secrets.brokered(name)}
+                already = set(current)
+                if key not in already:
+                    warn(f"{key} is not brokered now; run `cs secrets import` again to set it")
                 continue
             env.pop(key, None)
+            already.add(key)
+            current[key] = hosts
             for h in hosts:
                 if config.add_domain(config.project_file(path), h, project=path):
                     hosts_added.append(h)
+            remember(key, value, "b", hosts)
             info(f"  brokered for {', '.join(hosts)}")
         else:
             if choice == "d":
@@ -1879,12 +1937,42 @@ def _secrets_import(env_path: Path, project: Path) -> None:
             for b in secrets.brokered(name):
                 if b.env == key:
                     secrets.unbroker(name, b)
+            already.discard(key)
+            current.pop(key, None)
             env[key] = value
+            remember(key, original, choice)
             info("  saved")
+    # Variables set from this file earlier (or with no record of where from, e.g. set by an older cs)
+    # that the file no longer has, or has emptied: offer to remove them. Never by default.
+    emptied = {k for k, v in entries if secrets.classify(k, v) == "empty"}
+    in_file = {k for k, _ in entries} - emptied
+    for key in sorted(unreadable & (already | set(env))):
+        warn(f"{key} now has a multi-line value, which cs can't import; the sandbox keeps the previous one "
+             f"(`cs secrets rm {key}` to remove it)")
+    for key in sorted((already | set(env)) - in_file - unreadable):
+        src = imports.get(key, {}).get("src")
+        if src not in (None, source):
+            continue
+        how = "brokered" if key in already else "set"
+        where = f"empty in {env_path.name}" if key in emptied else f"no longer in {env_path.name}"
+        if typer.confirm(f"\n{key} is {how} in the sandbox but {where}. Remove it?",
+                         default=False, err=True):
+            for b in secrets.brokered(name):
+                if b.env == key:
+                    secrets.unbroker(name, b)
+            env.pop(key, None)
+            imports.pop(key, None)
+            info("  removed")
+    for key in [k for k, r in imports.items() if r.get("src") == source and k not in in_file
+                and k not in unreadable and k not in env and k not in already]:
+        imports.pop(key)  # gone from the file and from the sandbox: forget it
     try:
         secrets.write_env(path, env)
     except ValueError as e:
         die(str(e))
+    secrets.write_imports(path, imports)
+    if kept:
+        info(f"\nUnchanged since the last import, kept as they were: {', '.join(kept)} (`--all` asks about them too)")
     if hosts_added:
         try:
             reconcile(f"sandbox:{name}", config.read_domains(config.project_file(path)))
@@ -1933,6 +2021,9 @@ def secrets_rm(
         except ValueError as e:
             die(str(e))
         found = True
+    imports = secrets.read_imports(path)
+    if imports.pop(key, None) is not None:
+        secrets.write_imports(path, imports)  # a later import asks about it again
     if not found:
         die(f"{key} is not set for {name}")
     info(f"Removed {key}. Restart the session (`cs`) for it to take effect.")
