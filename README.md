@@ -314,13 +314,54 @@ the scan can't run or fails, `cs` asks before creating the sandbox (default: no)
 Your app inside the sandbox gets its environment from `cs secrets import .env`, which
 goes through each variable:
 
-- **broker** (API keys, bearer tokens): the real value stays on your host. The sandbox
-  gets a placeholder, and the sbx proxy replaces it in **HTTP headers** sent to the hosts
-  you name (those hosts are added to the project's allowlist). Not in query strings or
-  request bodies.
+- **broker** (API keys, bearer tokens, OAuth client secrets): the real value stays on your host, and
+  `cs` asks whether to broker it as a **secret** or as a **token** (see below). The hosts you name are
+  added to the project's allowlist.
 - **dev value** (database URLs and anything else that can't be brokered): a dev-only
   replacement, e.g. `postgres://postgres:postgres@localhost:5432/app` for the compose DB.
 - **pass** (plain config like `LOG_LEVEL`): passed as-is.
+
+**Secret or token?** The sbx proxy swaps a secret's placeholder only in request **headers**, never in
+query strings or bodies. So it depends on where your app sends the value:
+
+| Your app sends it ... | Broker as |
+|---|---|
+| unchanged in a header (`Authorization: Bearer ...`, `X-Api-Key`) | secret |
+| in the request body, e.g. an OAuth client secret (`AZURE_CLIENT_SECRET` with azure-identity) | token |
+| Basic-auth encoded, or only used to sign requests (`AWS_SECRET_ACCESS_KEY`) | neither: use a dev value or pass it |
+
+Names that contain `CLIENT_SECRET` default to token when the file also has the matching client ID
+(`AZURE_CLIENT_ID`); everything else defaults to secret, and token is always offered. `*SECRET_ACCESS_KEY` is never
+offered for brokering.
+
+**Token mode.** `cs` exchanges the client secret on your host for a short-lived access token, and
+brokers the token. It asks for the token endpoint (default from a tenant variable in the file: the secret's
+prefix + `TENANT_ID`, or `AZURE_TENANT_ID`, if it holds a GUID or a `*.onmicrosoft.com` name; otherwise
+give such a tenant or the full https token URL), the client ID (default from `AZURE_CLIENT_ID`), the scope (a short list
+of common ones, or type one), the hosts, the variable name for the token (default `AZURE_ACCESS_TOKEN`) and
+the refresh time (default `45m`). Then it fetches a token once to check the settings.
+
+- The client secret is stored only on the host, in `tokens/<sandbox>-<TOKEN_VAR>.json` (mode 600). The
+  sandbox never gets it: the source variable is not set there at all.
+- sbx runs `python -I -m claude_sandbox.tokenhelper <that file>` on your host to get the token, and
+  runs it again after each refresh time. The command contains no secret. It pins the Python that runs `cs`
+  now: after reinstalling `cs` somewhere else, run `cs secrets import` again (it notices and asks again).
+- The helper sends the credentials in the request body (`client_secret_post`). Providers that need Basic
+  auth, or extra parameters such as Auth0's `audience`, are not supported.
+- The token's lifetime must be longer than the refresh time (`cs` warns if it isn't and suggests one).
+  After you rotate the secret and re-import, the sandbox can still hold the old token for up to one
+  refresh time.
+- Your app must change: instead of logging in with the client secret, send
+  `Authorization: Bearer $AZURE_ACCESS_TOKEN` to the API. The variable holds a placeholder that the proxy
+  swaps for the current token.
+- **List only the API's own hosts** (for Power BI: `api.powerbi.com`). sbx 0.51 does not mask the real
+  value in responses, so a host that echoes requests back would reveal it. This holds for secrets too.
+- If the secret in the file changes, the next `cs secrets import` asks again. Press Enter through the
+  prompts (they default to your earlier answers) and it just updates the secret.
+- `cs secrets ls` shows these as `token`. `cs secrets rm` takes the token's name or the original
+  variable's name, and also deletes the token file. `cs rm` and `cs rebuild` delete the sandbox's token files and token records, so the
+  next import asks about those variables afresh. On Windows token mode is untested.
+- A token is only for APIs that take a bearer token. Values must be at least 8 characters.
 
 Plain values are kept in `projects/<folder>-<hash>.env.json` (mode 600, lossless); `cs`
 generates `projects/<folder>-<hash>.env` (docker env-file format, literal `KEY=VALUE`) from it and
@@ -460,6 +501,7 @@ Every `cs` launch tells you if the list has tools the sandbox doesn't have yet.
 | `projects/<folder>-<hash>.env.json` | Plain/dev env values for one project (mode 600; Windows: profile ACLs) |
 | `projects/<folder>-<hash>.env` | Generated from the JSON for `sbx run --env-file` |
 | `projects/<folder>-<hash>.imports.json` | Per variable: a keyed fingerprint of the imported value, what you chose, which file (so a re-import asks only about changes) |
+| `tokens/<sandbox>-<VAR>.json` | Token mode: token URL, client ID, scope and the client secret, for the helper sbx runs (files mode 600, folder 700; Windows: profile ACLs) |
 | `fingerprint.key` | Key for those fingerprints (mode 600) |
 | `projects/<folder>-<hash>.mounts` | Read-only folders for one project (`cs mount`), one relative path per line |
 | `projects/<folder>-<hash>.tools` | Extra tools for one project (`cs tools`): a stack name, `apt:<package>` or a kit directory per line |

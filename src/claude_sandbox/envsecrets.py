@@ -18,6 +18,8 @@ import math
 import secrets as _random
 import os
 import re
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -114,9 +116,12 @@ def _entropy(value: str) -> float:
 
 
 def classify(key: str, value: str) -> str:
-    """'empty' | 'connection' (credentials in a URL; not brokerable) | 'secret' | 'plain'."""
+    """'empty' | 'connection' (credentials in a URL; not brokerable) | 'signing' (signs requests, never
+    travels; not brokerable) | 'secret' | 'plain'."""
     if not value:
         return "empty"
+    if key.upper().endswith("SECRET_ACCESS_KEY"):
+        return "signing"
     if _URL_WITH_PASSWORD.search(value):
         return "connection"
     if "://" in value:
@@ -270,6 +275,9 @@ class Brokered:
     env: str
     hosts: list[str]
     placeholder: str
+    kind: Optional[str] = None  # "command" for secrets sbx gets by running a command (cs tokens)
+    source: Optional[str] = None
+    refresh: Optional[str] = None
 
 
 def brokered(sandbox: str) -> list[Brokered]:
@@ -277,7 +285,10 @@ def brokered(sandbox: str) -> list[Brokered]:
     out = []
     for s in data.get("custom_secrets") or []:
         if isinstance(s, dict) and s.get("scope") == sandbox and s.get("env") and s.get("placeholder"):
-            out.append(Brokered(str(s["env"]), [str(h) for h in s.get("targets") or []], str(s["placeholder"])))
+            out.append(Brokered(str(s["env"]), [str(h) for h in s.get("targets") or []], str(s["placeholder"]),
+                                str(s["kind"]) if s.get("kind") else None,
+                                str(s["source"]) if s.get("source") else None,
+                                str(s["refresh"]) if s.get("refresh") else None))
     return out
 
 
@@ -293,6 +304,218 @@ def broker(sandbox: str, env: str, value: str, hosts: list[str]) -> None:
 
 def unbroker(sandbox: str, b: Brokered) -> None:
     sbx.run("secret", "rm", "--sandbox", sandbox, "--placeholder", b.placeholder, "-f", capture=True)
+
+
+# ---- tokens: the host exchanges an OAuth client secret for a short-lived access token ----
+# The proxy only swaps placeholders in headers, and client secrets travel in the POST body of the
+# token request. So the client secret stays in tokens/<sandbox>-<VAR>.json on the host, sbx runs
+# `python -m claude_sandbox.tokenhelper <file>` to get a token (re-run after the refresh time) and
+# brokers that as a normal secret for the API's hosts.
+
+COMMON_SCOPES = [
+    ("Power BI", "https://analysis.windows.net/powerbi/api/.default", ["api.powerbi.com"]),
+    ("Microsoft Graph", "https://graph.microsoft.com/.default", ["graph.microsoft.com"]),
+    ("Azure Resource Manager", "https://management.azure.com/.default", ["management.azure.com"]),
+    ("Azure Storage", "https://storage.azure.com/.default", []),
+]
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_GUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_TENANT_DOMAIN = re.compile(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.onmicrosoft\.com", re.IGNORECASE)
+_REFRESH = re.compile(r"([1-9][0-9]*)([mh])")
+
+
+def lookup(values: dict[str, str], name: str) -> Optional[str]:
+    """A variable's value by name, ignoring case; None if missing or empty."""
+    up = name.upper()
+    return next((v for k, v in values.items() if k.upper() == up and v), None)
+
+
+def default_mode(key: str, file_vars: Optional[dict[str, str]] = None) -> tuple[str, str]:
+    """(default choice 's' or 't', why) for brokering this variable. Token only for an OAuth client secret
+    whose client ID sits next to it in the file."""
+    if "CLIENT_SECRET" in key.upper() and (file_vars is None or lookup(file_vars, client_id_name(key))):
+        return "t", "OAuth client secrets are sent in the request body, which the proxy can't fill in"
+    return "s", "works if your app sends it unchanged in a header such as Authorization or X-Api-Key"
+
+
+def entra_url(tenant: str) -> str:
+    return f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+
+
+def parse_token_endpoint(text: str) -> str:
+    """A full https token URL, or an Azure tenant (GUID or *.onmicrosoft.com) turned into the Entra v2 URL."""
+    text = text.strip()
+    if _GUID.fullmatch(text) or _TENANT_DOMAIN.fullmatch(text):
+        return entra_url(text)
+    parts = urlsplit(text)
+    if parts.scheme != "https":
+        raise config.ConfigError("give an Azure tenant ID (GUID or *.onmicrosoft.com) or the full https:// token URL")
+    if parts.username or parts.password or not parts.hostname:
+        raise config.ConfigError("the token URL must be a plain https URL without credentials")
+    config.validate_hostname(parts.hostname)
+    return text
+
+
+def token_sibling_names(key: str) -> tuple[list[str], str]:
+    """(tenant variable names to look for, default token variable name) for an OAuth client secret."""
+    i = key.upper().find("CLIENT_SECRET")
+    if i >= 0:
+        prefix = key[:i]
+    else:
+        prefix = key.rsplit("_", 1)[0] + "_" if "_" in key else ""
+    return [prefix + "TENANT_ID", "AZURE_TENANT_ID"], prefix + "ACCESS_TOKEN"
+
+
+def client_id_name(key: str) -> str:
+    i = key.upper().find("CLIENT_SECRET")
+    if i >= 0:
+        return key[:i] + "CLIENT_ID"
+    i = key.upper().rfind("SECRET")
+    return key[:i] + "ID" + key[i + 6:] if i >= 0 else ""
+
+
+def parse_refresh(text: str) -> str:
+    m = _REFRESH.fullmatch(text.strip().lower())
+    if not m:
+        raise config.ConfigError("use a duration like 45m or 2h")
+    return m.group(0)
+
+
+_DURATION = re.compile(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
+
+
+def duration_seconds(text: Optional[str]) -> Optional[int]:
+    """Seconds in a duration like 45m, 1h or 1h0m0s; None if it isn't one."""
+    m = _DURATION.fullmatch((text or "").strip().lower())
+    if not text or not m or not any(m.groups()):
+        return None
+    h, mi, sec = (int(x or 0) for x in m.groups())
+    return h * 3600 + mi * 60 + sec
+
+
+def valid_env_name(name: str) -> bool:
+    return bool(_ENV_NAME.fullmatch(name))
+
+
+def token_config_name(sandbox: str, var: str) -> str:
+    return f"{sandbox}-{var}.json"
+
+
+def tokens_dir() -> Path:
+    d = config.CONFIG_DIR / "tokens"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        d.chmod(0o700)
+    except OSError:
+        pass  # Windows
+    return d
+
+
+def token_config_path(sandbox: str, var: str) -> Path:
+    return config.CONFIG_DIR / "tokens" / token_config_name(sandbox, var)
+
+
+def write_token_config(path: Path, cfg: dict[str, str]) -> None:
+    tokens_dir()
+    config.atomic_write(path, json.dumps(cfg, indent=2, sort_keys=True) + "\n", private=True)
+
+
+def read_token_config(path: Path) -> Optional[dict[str, str]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else None
+
+
+def forget_tokens(sandbox: str, project: Optional[Path]) -> None:
+    """The sandbox is gone (sbx drops its secrets): delete its token files and the project's token records."""
+    d = config.CONFIG_DIR / "tokens"
+    if d.is_dir():
+        for f in d.glob(glob_escape(f"{sandbox}-") + "*.json"):
+            f.unlink(missing_ok=True)
+    if project is not None and imports_file(project).exists():
+        imports = read_imports(project)
+        kept = {k: r for k, r in imports.items() if r.get("how") != "t"}
+        if kept != imports:
+            write_imports(project, kept)
+
+
+def glob_escape(text: str) -> str:
+    return re.sub(r"([*?\[])", r"[\1]", text)
+
+
+def helper_argv(cfg_path: Path) -> list[str]:
+    """Isolated mode (-I): no PYTHONPATH or current-directory imports for a process that handles a secret."""
+    return [sys.executable, "-I", "-m", "claude_sandbox.tokenhelper", str(cfg_path)]
+
+
+def check_token(cfg: dict[str, str], refresh: Optional[str] = None) -> tuple[Optional[str], Optional[str]]:
+    """Fetch a token once with the helper. Returns (problem, note): problem is None if it worked, else a
+    short message (never the secret); note is a warning when the token lives too short for the refresh time."""
+    d = tokens_dir()
+    for old in d.glob("check-*.json"):  # left behind by an interrupted check
+        old.unlink(missing_ok=True)
+    tmp = d / f"check-{_random.token_hex(6)}.json"
+    write_token_config(tmp, cfg)
+    try:
+        r = subprocess.run(helper_argv(tmp), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=60, cwd=config.CONFIG_DIR, env={**os.environ, "CS_TOKEN_INFO": "1"})
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"could not run the token helper: {e}", None
+    finally:
+        tmp.unlink(missing_ok=True)
+    stderr = (r.stderr or "").strip()
+    if r.returncode == 0 and r.stdout.strip():
+        m = re.search(r"expires_in=(\d+)", stderr)
+        want = duration_seconds(refresh)
+        if m and want is not None and int(m.group(1)) < want + 300:
+            life = int(m.group(1))
+            return None, (f"the token lives {life // 60} min but the refresh time is {refresh}: it could expire "
+                          f"before it is renewed. Use a refresh of about {max(1, life // 120)}m.")
+        return None, None
+    msg = stderr.replace(cfg.get("client_secret", "\0"), "***") or "the token helper failed"
+    if "invalid_client" in msg:
+        msg += "\n  Hint: use the client secret's Value (shown once when created), not its Secret ID."
+    return msg, None
+
+
+def _set_command_secret(sandbox: str, env: str, hosts: list[str], command: str, refresh: str) -> None:
+    args = ["secret", "set-custom", "--sandbox", sandbox, "--env", env, "--command", command, "--refresh", refresh]
+    for h in hosts:
+        args += ["--host", h]
+    sbx.run(*args, capture=True)
+
+
+def broker_token(sandbox: str, token_var: str, source_var: str, hosts: list[str], command: str,
+                 refresh: str) -> bool:
+    """Register the helper command with sbx as the secret for token_var; the source variable is not set.
+    The helper reads its config file on every refresh, so when sbx already has the same command, hosts and
+    refresh for token_var nothing is re-registered (returns False: the placeholder stays the same). sbx
+    refuses a second entry for one variable, so changed settings mean remove, then set; if setting fails,
+    the old entry is put back before the error is raised. Returns True when (re)registered."""
+    entries = brokered(sandbox)
+    existing = [b for b in entries if b.env == token_var]
+    same = (len(existing) == 1 and existing[0].kind == "command" and existing[0].source == command
+            and hosts_id(existing[0].hosts) == hosts_id(hosts)
+            and duration_seconds(existing[0].refresh) == duration_seconds(refresh))
+    if not same:
+        for b in existing:
+            unbroker(sandbox, b)
+        try:
+            _set_command_secret(sandbox, token_var, hosts, command, refresh)
+        except sbx.SbxError:
+            for b in existing:
+                if b.kind == "command" and b.source and b.refresh:
+                    try:
+                        _set_command_secret(sandbox, b.env, b.hosts, b.source, b.refresh)
+                    except sbx.SbxError:
+                        pass
+            raise
+    for b in entries:
+        if b.env == source_var:
+            unbroker(sandbox, b)
+    return not same
 
 
 def run_args(sandbox: str, project: Path) -> list[str]:

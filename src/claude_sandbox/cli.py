@@ -1474,6 +1474,12 @@ def _remove_locked(name: str, force: bool, rec: Optional[dict]) -> None:
         die(str(e))
     if rec and rec.get("copy"):
         repocopy.delete(Path(rec["copy"]))
+    # sbx dropped the sandbox's secrets, so the token files (with client secrets) and the records that
+    # point at them go too. After `cs rebuild` the next import asks about those variables afresh.
+    try:
+        secrets.forget_tokens(name, Path(rec["project"]) if rec and rec.get("project") else None)
+    except (OSError, config.ConfigError) as e:
+        warn(f"could not clean up token files: {e}")
     config.forget_sandbox(name)
     info(f"Removed {name}")
 
@@ -1811,6 +1817,87 @@ def _ask_hosts(key: str, current: Optional[list[str]] = None) -> list[str]:
             warn(str(e))
 
 
+def _token_command(cfg_path: Path, windows: Optional[bool] = None) -> str:
+    """The shell command sbx runs on the host to get a token: this Python, isolated mode, the helper module.
+    On Windows, plain or double-quoted arguments (untested there)."""
+    argv = secrets.helper_argv(cfg_path)
+    if (os.name == "nt") if windows is None else windows:
+        return " ".join(a if re.fullmatch(r"[A-Za-z0-9_./:\\=%+-]+", a) else '"' + a.replace('"', '\\"') + '"' for a in argv)
+    return " ".join(shell_quote(a, windows=False) for a in argv)
+
+
+def _ask_valid(prompt: str, check, default: Optional[str] = None) -> str:
+    """Prompt until check(answer) returns a value; check raises config.ConfigError to refuse."""
+    while True:
+        raw = typer.prompt(prompt, default=default) if default else typer.prompt(prompt)
+        try:
+            return check(raw.strip())
+        except config.ConfigError as e:
+            warn(str(e))
+
+
+def _ask_token_settings(key: str, file_vars: dict[str, str], old: Optional[dict[str, str]],
+                        old_hosts: Optional[list[str]], old_var: Optional[str], old_refresh: Optional[str],
+                        taken: Optional[dict[str, str]] = None) -> tuple[dict[str, str], str, list[str], str]:
+    """Prompt for everything a token needs. Returns (config sans secret, token var, hosts, refresh).
+    Defaults come from the earlier token setup, else from sibling variables in the .env file."""
+    old = old or {}
+    tenants, default_var = secrets.token_sibling_names(key)
+    tenant = next((v for v in (secrets.lookup(file_vars, n) for n in tenants) if v), "")
+    default_url = old.get("token_url")
+    if not default_url and tenant:
+        try:
+            default_url = secrets.parse_token_endpoint(tenant)  # GUID or *.onmicrosoft.com
+        except config.ConfigError:
+            pass
+
+    def url_check(text: str) -> str:
+        return secrets.parse_token_endpoint(text)
+    if default_url:
+        token_url = _ask_valid("  Token endpoint (Enter accepts)", url_check, default_url)
+    else:
+        token_url = _ask_valid("  Azure tenant ID (GUID or *.onmicrosoft.com), or the full https token URL for another OAuth provider", url_check)
+
+    id_default = old.get("client_id") or secrets.lookup(file_vars, secrets.client_id_name(key))
+
+    def need(text: str) -> str:
+        if not text:
+            raise config.ConfigError("this is required")
+        return text
+    client_id = _ask_valid("  Client ID", need, id_default)
+
+    typer.echo("  Common scopes:", err=True)
+    for i, (label, scope, _) in enumerate(secrets.COMMON_SCOPES, 1):
+        typer.echo(f"    {i}. {label}: {scope}", err=True)
+
+    def scope_check(text: str) -> str:
+        if text.isdigit():
+            n = int(text)
+            if not 1 <= n <= len(secrets.COMMON_SCOPES):
+                raise config.ConfigError(f"pick 1-{len(secrets.COMMON_SCOPES)} or type a scope")
+            return secrets.COMMON_SCOPES[n - 1][1]
+        return need(text)
+    scope = _ask_valid("  Scope (number, or type one)", scope_check, old.get("scope") or None)
+
+    typer.echo("  The token is sent only to the hosts you list. List only the API's own hosts: a host that\n"
+               "  echoes requests back would reveal the token.", err=True)
+    default_hosts = old_hosts or next((h for _, s_, h in secrets.COMMON_SCOPES if s_ == scope), [])
+    hosts = _ask_hosts("the token", default_hosts or None)
+
+    def var_check(text: str) -> str:
+        if not secrets.valid_env_name(text):
+            raise config.ConfigError(f"{text!r} is not a valid variable name")
+        if secrets.is_reserved(text):
+            raise config.ConfigError(f"{text} is a reserved name")
+        if text in file_vars or text in (taken or {}):
+            raise config.ConfigError(f"{text} is already used ({(taken or {}).get(text, 'a variable in the file')})")
+        return text
+    token_var = _ask_valid("  Variable name for the token in the sandbox", var_check, old_var or default_var)
+
+    refresh = _ask_valid("  Refresh the token every (e.g. 45m, 1h)", secrets.parse_refresh, old_refresh or "45m")
+    return ({"token_url": token_url, "client_id": client_id, "scope": scope}, token_var, hosts, refresh)
+
+
 @secrets_app.command("import")
 def secrets_import(
     env_path: Path = typer.Argument(Path(".env"), help="dotenv file to import (default: .env)."),
@@ -1821,6 +1908,8 @@ def secrets_import(
 
     broker: real value stays on your host; the sandbox sees a placeholder that the proxy
             swaps in HTTP headers sent to the hosts you name (API keys, bearer tokens).
+            An OAuth client secret is brokered as a token: cs gets a short-lived access
+            token for it on your host and the sandbox gets a placeholder for that.
     dev:    give a dev-only replacement value (e.g. a local database URL).
     pass:   pass the value as-is (fine for non-secret config).
     skip:   leave it out.
@@ -1857,9 +1946,12 @@ def _secrets_import(env_path: Path, project: Path, ask_all: bool = False) -> Non
 def _secrets_import_entries(env_path: Path, path: Path, name: str, entries: list[tuple[str, str]],
                             unreadable: set[str], ask_all: bool) -> None:
     env = secrets.read_env(path)
-    current = {b.env: b.hosts for b in secrets.brokered(name)}
+    current_b = secrets.brokered(name)
+    current = {b.env: b.hosts for b in current_b}
+    broker_of = {b.env: b for b in current_b}
     already = set(current)
     imports = secrets.read_imports(path)
+    file_vars = dict(entries)
     source = str(env_path)
     kept: list[str] = []
     hosts_added: list[str] = []
@@ -1872,19 +1964,99 @@ def _secrets_import_entries(env_path: Path, path: Path, name: str, entries: list
         how = rec.get("how")
         if how == "b":
             return key in already and key not in env and rec.get("hosts") == secrets.hosts_id(current[key])
+        if how == "t":
+            tv = rec.get("token_var", "")
+            b = broker_of.get(tv)
+            cfg_file = secrets.token_config_path(name, tv) if tv else None
+            return (b is not None and b.kind == "command" and key not in already and key not in env
+                    and rec.get("hosts") == secrets.hosts_id(b.hosts) and cfg_file.exists()
+                    and b.source == _token_command(cfg_file)
+                    and secrets.duration_seconds(b.refresh) == secrets.duration_seconds(rec.get("refresh")))
         if how == "p":
             return env.get(key) == value and key not in already
         if how == "d":
             return key in env and key not in already
         return how == "s" and key not in already and key not in env
 
-    def remember(key: str, value: str, how: str, hosts: Optional[list[str]] = None) -> None:
-        imports[key] = {"fp": secrets.fingerprint(key, value), "how": how, "src": source}
+    def remember(key: str, value: str, how: str, hosts: Optional[list[str]] = None, **extra: str) -> None:
+        imports[key] = {"fp": secrets.fingerprint(key, value), "how": how, "src": source, **extra}
         if hosts is not None:
             imports[key]["hosts"] = secrets.hosts_id(hosts)
         secrets.write_imports(path, imports)  # right away: an interrupted import keeps what was decided
 
+    def drop_token(key: str) -> None:
+        """Remove the token (and its config file) that an earlier import made from this variable."""
+        rec = imports.get(key, {})
+        tv = rec.get("token_var")
+        if rec.get("how") != "t" or not tv:
+            return
+        for b in secrets.brokered(name):
+            if b.env == tv:
+                secrets.unbroker(name, b)
+        secrets.token_config_path(name, tv).unlink(missing_ok=True)
+        already.discard(tv)
+        current.pop(tv, None)
+        imports.pop(key, None)
+
+    def import_token(key: str, value: str) -> bool:
+        """Set up a token for this client secret. False: it didn't work and nothing was registered."""
+        if _is_windows():
+            warn("token mode is untested on Windows (the helper command is quoted for cmd/PowerShell on a best-effort basis)")
+        rec = imports.get(key, {})
+        old_var = rec.get("token_var") if rec.get("how") == "t" else None
+        old = secrets.read_token_config(secrets.token_config_path(name, old_var)) if old_var else None
+        taken = {k: "a variable in the sandbox's environment" for k in env}
+        taken.update({k: "already brokered" for k in already if k != old_var})
+        taken.update({r["token_var"]: f"the token for {k}" for k, r in imports.items()
+                      if k != key and r.get("how") == "t" and r.get("token_var")})
+        cfg, token_var, hosts, refresh = _ask_token_settings(
+            key, file_vars, old, current.get(old_var) if old_var else None, old_var,
+            rec.get("refresh") if old_var else None, taken)
+        cfg["client_secret"] = value
+        info("  Checking that the token endpoint accepts it ...")
+        problem, note = secrets.check_token(cfg, refresh)
+        if problem:
+            warn(f"the token endpoint refused it: {problem}")
+            if old_var:
+                info("  The existing token is unchanged and keeps working.")
+            return False
+        if note:
+            warn(note)
+        cfg_path = secrets.token_config_path(name, token_var)
+        previous = cfg_path.read_bytes() if cfg_path.exists() else None
+        secrets.write_token_config(cfg_path, cfg)
+        try:
+            registered = secrets.broker_token(name, token_var, key, hosts, _token_command(cfg_path), refresh)
+        except sbx.SbxError as e:
+            warn(str(e))
+            if previous is None:
+                cfg_path.unlink(missing_ok=True)
+            else:
+                config.atomic_write(cfg_path, previous.decode("utf-8"), private=True)
+            if old_var:
+                info("  Registering failed; cs put the previous token back (restart the session to be sure).")
+            return True  # not a wrong answer: don't loop; the next import asks again
+        if not registered:
+            info(f"  Updated the client secret for ${token_var}; sbx uses it from its next refresh "
+                 f"(every {refresh}).")
+        if old_var and old_var != token_var:
+            drop_token(key)  # the new one is registered: now the old one can go
+        env.pop(key, None)
+        already.discard(key)
+        current.pop(key, None)
+        already.add(token_var)
+        current[token_var] = hosts
+        for h in hosts:
+            if config.add_domain(config.project_file(path), h, project=path):
+                hosts_added.append(h)
+        remember(key, value, "t", hosts, token_var=token_var, cfg=cfg_path.name, refresh=refresh)
+        info(f"  Your app gets ${token_var} (a placeholder the proxy swaps for a fresh token); {key} is not set "
+             f"in the sandbox.\n  Send it as `Authorization: Bearer ${token_var}` to {', '.join(hosts)} "
+             "instead of logging in with the client secret.")
+        return True
+
     labels = {"secret": "looks secret", "connection": "URL with credentials, can't be brokered",
+              "signing": "used to sign requests, can't be brokered",
               "plain": "looks like plain config", "empty": "empty"}
     for key, value in entries:
         if secrets.is_reserved(key):
@@ -1896,8 +2068,8 @@ def _secrets_import_entries(env_path: Path, path: Path, name: str, entries: list
         if not ask_all and unchanged(key, value):
             kept.append(key)
             continue
-        choices = {"secret": "b/d/p/s", "connection": "d/p/s", "plain": "p/d/s"}[kind]
-        default = {"secret": "b", "connection": "d", "plain": "p"}[kind]
+        choices = {"secret": "b/d/p/s", "connection": "d/p/s", "signing": "d/p/s", "plain": "p/d/s"}[kind]
+        default = {"secret": "b", "connection": "d", "signing": "d", "plain": "p"}[kind]
         note = " (currently brokered)" if key in already else (" (currently set)" if key in env else "")
         typer.echo(f"\n{key}: {labels[kind]}{note}", err=True)
         choice = ""
@@ -1905,6 +2077,15 @@ def _secrets_import_entries(env_path: Path, path: Path, name: str, entries: list
             choice = typer.prompt(f"  [b]roker [d]ev value [p]ass as-is [s]kip ({choices})",
                                   default=default).strip().lower()[:1]
         if choice == "s":
+            rec = imports.get(key, {})
+            if rec.get("how") == "t" and rec.get("token_var") in already:
+                if typer.confirm(f"  Remove the token for {key} ({rec['token_var']}) too?", default=False, err=True):
+                    drop_token(key)
+                    remember(key, value, "s")
+                else:
+                    rec["fp"] = secrets.fingerprint(key, value)  # keep the token and its link to this variable
+                    secrets.write_imports(path, imports)
+                continue
             remember(key, value, "s")
             continue
         original = value  # what's in the .env file; a dev value replaces `value` below
@@ -1912,6 +2093,22 @@ def _secrets_import_entries(env_path: Path, path: Path, name: str, entries: list
             if not typer.confirm("  Pass the real value? The agent and anything in the sandbox can read it", default=False):
                 continue
         if choice == "b":
+            rec_mode, why = secrets.default_mode(key, file_vars)
+            while True:
+                typer.echo(f"  Recommended: {rec_mode}: {why}", err=True)
+                mode = ""
+                while mode not in ("s", "t"):
+                    mode = typer.prompt("  Broker as [s]ecret (sent unchanged in a header) or [t]oken (cs exchanges it "
+                                        "on your host for a short-lived access token)?",
+                                        default=rec_mode).strip().lower()[:1]
+                if mode == "s" or import_token(key, value):
+                    break
+                if not typer.confirm("  Choose again?", default=True, err=True):
+                    mode = "skip"
+                    break
+            if mode != "s":
+                continue
+            drop_token(key)
             hosts = _ask_hosts(key, current.get(key))
             try:
                 secrets.broker(name, key, value, hosts)
@@ -1934,6 +2131,7 @@ def _secrets_import_entries(env_path: Path, path: Path, name: str, entries: list
         else:
             if choice == "d":
                 value = typer.prompt("  Dev value")
+            drop_token(key)
             for b in secrets.brokered(name):
                 if b.env == key:
                     secrets.unbroker(name, b)
@@ -1946,17 +2144,23 @@ def _secrets_import_entries(env_path: Path, path: Path, name: str, entries: list
     # that the file no longer has, or has emptied: offer to remove them. Never by default.
     emptied = {k for k, v in entries if secrets.classify(k, v) == "empty"}
     in_file = {k for k, _ in entries} - emptied
-    for key in sorted(unreadable & (already | set(env))):
+    # A token belongs to the variable it was made from: judged (and removed) under that name.
+    token_of = {r["token_var"]: k for k, r in imports.items() if r.get("how") == "t" and r.get("token_var")}
+    sources = {k for k, r in imports.items() if r.get("how") == "t" and r.get("token_var") in already}
+    present = ((already | set(env)) - set(token_of)) | sources
+    for key in sorted(unreadable & present):
         warn(f"{key} now has a multi-line value, which cs can't import; the sandbox keeps the previous one "
              f"(`cs secrets rm {key}` to remove it)")
-    for key in sorted((already | set(env)) - in_file - unreadable):
+    for key in sorted(present - in_file - unreadable):
         src = imports.get(key, {}).get("src")
         if src not in (None, source):
             continue
-        how = "brokered" if key in already else "set"
+        how = "brokered" if key in already or key in sources else "set"
         where = f"empty in {env_path.name}" if key in emptied else f"no longer in {env_path.name}"
         if typer.confirm(f"\n{key} is {how} in the sandbox but {where}. Remove it?",
                          default=False, err=True):
+            if key in sources:
+                drop_token(key)
             for b in secrets.brokered(name):
                 if b.env == key:
                     secrets.unbroker(name, b)
@@ -1964,7 +2168,8 @@ def _secrets_import_entries(env_path: Path, path: Path, name: str, entries: list
             imports.pop(key, None)
             info("  removed")
     for key in [k for k, r in imports.items() if r.get("src") == source and k not in in_file
-                and k not in unreadable and k not in env and k not in already]:
+                and k not in unreadable and k not in env and k not in already
+                and r.get("token_var", "") not in already]:
         imports.pop(key)  # gone from the file and from the sandbox: forget it
     try:
         secrets.write_env(path, env)
@@ -1986,7 +2191,15 @@ def secrets_ls(project: Path = typer.Option(Path("."), "--project", "-p", help="
     """List the project's brokered secrets and env variables (names only)."""
     path, name = _existing_sandbox(project)
     try:
-        rows = [(b.env, "brokered", ", ".join(b.hosts)) for b in secrets.brokered(name)]
+        from_var = {r["token_var"]: k for k, r in secrets.read_imports(path).items()
+                    if r.get("how") == "t" and r.get("token_var")}
+        rows = []
+        for b in secrets.brokered(name):
+            if b.kind == "command":
+                src = f" (from {from_var[b.env]})" if b.env in from_var else ""
+                rows.append((b.env, "token", ", ".join(b.hosts) + src))
+            else:
+                rows.append((b.env, "brokered", ", ".join(b.hosts)))
     except sbx.SbxError as e:
         die(str(e))
     rows += [(k, "env", "") for k in secrets.read_env(path)]
@@ -2007,13 +2220,27 @@ def secrets_rm(
     """Remove a brokered secret or env variable from the project's sandbox."""
     path, name = _existing_sandbox(project)
     found = False
+    imports = secrets.read_imports(path)
+    # a token can be removed by its own name or by the variable it was made from
+    tokens = {k: r["token_var"] for k, r in imports.items() if r.get("how") == "t" and r.get("token_var")
+              and key in (k, r["token_var"])}
+    names = {key, *tokens.values()}
     try:
         for b in secrets.brokered(name):
-            if b.env == key:
+            if b.env in names:
                 secrets.unbroker(name, b)
                 found = True
     except sbx.SbxError as e:
         die(str(e))
+    for n in names:
+        cfg_file = secrets.token_config_path(name, n)
+        if cfg_file.exists():
+            cfg_file.unlink()
+            found = True
+    for k in tokens:
+        imports.pop(k)
+        secrets.write_imports(path, imports)
+    found = found or bool(tokens)
     env = secrets.read_env(path)
     if env.pop(key, None) is not None:
         try:
@@ -2021,7 +2248,6 @@ def secrets_rm(
         except ValueError as e:
             die(str(e))
         found = True
-    imports = secrets.read_imports(path)
     if imports.pop(key, None) is not None:
         secrets.write_imports(path, imports)  # a later import asks about it again
     if not found:
