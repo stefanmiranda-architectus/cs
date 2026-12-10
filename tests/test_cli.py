@@ -600,11 +600,15 @@ def test_sync_hands_over_then_fetches(cfg, tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(cli, "sync_clone", lambda n, p, c: calls.append("sync"))
     monkeypatch.setattr(cli, "fetch_from_sandbox", lambda name, restart=False: calls.append(("fetch", restart)) or [])
-    monkeypatch.setattr(cli, "report_fetched", lambda name, project, before: calls.append(("report", before)))
+    monkeypatch.setattr(cli, "report_fetched",
+                        lambda name, project, before, merged=None: calls.append(("report", before, merged)))
+    monkeypatch.setattr(cli, "plan_merge", lambda name, project: ("dev", "ff", "a", "b"))
+    monkeypatch.setattr(cli, "merge_current", lambda name, project, plan: calls.append(("merge", plan[0])))
     r = runner.invoke(cli.app, ["sync"])
     assert r.exit_code == 0, r.output
-    # hand over first; never restart (keeps an open session alive); report against the pre-fetch state
-    assert calls == ["sync", ("fetch", False), ("report", {})]
+    # hand over first; never restart (keeps an open session alive); report against the pre-fetch state,
+    # leaving out the branch it then fast-forwards
+    assert calls == ["sync", ("fetch", False), ("report", {}, "dev"), ("merge", "dev")]
 
     def broken(name, restart=False):
         raise cli.FetchError("daemon down")

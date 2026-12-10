@@ -32,7 +32,10 @@ one sandbox per project, with a default dev-tools kit and per-project network al
    - It commits on its own branch. Run `cs fetch` to bring its work over as
      `sandbox-claude-<folder>/*` branches, then review and merge them as usual
      (see [the FAQ](#faq-will-the-agents-branches-clutter-my-repo)).
-   - `cs sync` does both at once, from your project folder: hands your commits over, then fetches the agent's.
+   - `cs sync` does both at once, from your project folder: hands your commits over, fetches the agent's,
+     and if you're on the branch the agent works on (say both are on `dev`), fast-forwards your `dev` to
+     its commits. It never makes a merge commit, and leaves your branch alone if that could overwrite
+     anything of yours.
    - Need a site it can't reach? `cs domain add <host>`. Need your app's env? `cs secrets import .env`.
    - Want it to read test output from a gitignored folder such as `data/`? `cs mount add data`
      (read-only; see [Read-only folders](#read-only-folders-test-data-and-other-output)).
@@ -65,6 +68,9 @@ same way `origin/` is GitHub. So `cs fetch` gives you `sandbox-claude-my-repo/fe
   [How it works](#how-it-works)). The agent pushes its branch to GitHub and opens a PR. Review and merge it
   like any teammate's PR; turn on *Automatically delete head branches* in the GitHub repo settings and the
   branch disappears on merge. Nothing to fetch locally.
+- **Same branch.** You and the agent both work on, say, `dev`: run `cs sync` while on `dev` and your
+  `dev` is fast-forwarded to the agent's commits (it prints how to review or undo that). If you both
+  committed, it leaves your branch alone and prints the `git merge` to run.
 - **Locally.** `cs fetch`, then look at and merge what you want:
   ```bash
   git log -p main..sandbox-claude-my-repo/feature/login-timeout
@@ -149,7 +155,8 @@ cs tools rm dotnet                          # take it off the list (an installed
 
 cs token                                    # let the agent push branches + open PRs (repo-scoped token)
 cs token --rm                               # take that ability away again
-cs sync                                     # both ways, without attaching: your commits in, the agent's out
+cs sync                                     # both ways, without attaching: your commits in, the agent's out,
+                                            # and your checked-out branch fast-forwarded to the agent's
 cs fetch                                    # bring the agent's commits over (sandbox-<name>/* branches)
 cs prune [--dry-run] [--force]              # delete merged fetched branches of removed sandboxes
 cs domain add api.stripe.com                # allow for this project (applied immediately)
@@ -221,7 +228,18 @@ HEAD follows your current branch), and for an existing sandbox it then runs `git
 inside it: if the agent's checked-out branch has a matching `host/<branch>` and its working tree is
 clean, it is **fast-forwarded** to your commits; if you and the agent have both committed
 (diverged), nothing is changed and `cs` tells you to ask the agent to merge or rebase. `cs sync`
-does the same without attaching, then also runs `cs fetch` (without ending an open agent session). The agent commits on a branch inside the sandbox and you pull its work with `cs fetch` (git
+does the same without attaching, then also runs `cs fetch` (without ending an open agent session)
+and fast-forwards your checked-out branch to the agent's branch of the same name, when that only
+adds the agent's commits on top of yours. It never makes a merge commit, runs no git hooks, and
+leaves your branch alone (printing the `git merge` to run yourself) when the update would overwrite
+uncommitted changes or files git doesn't track (such as a gitignored `.env`), or when the agent changed
+`.gitattributes`, `.lfsconfig` or `.gitmodules` (they control what git runs on checkout). It puts the
+agent's files in your working tree without a review step, so it prints the `git log -p` to review
+and the `git reset --keep` to undo, and warns when the agent changed files that can run code on your
+machine when you open, build or test the project (`.envrc`, `.vscode/`, `.claude/`, `package.json`,
+`Makefile`, `*.csproj`, ...; a heuristic, not a guarantee). `cs fetch` alone never changes your branches.
+
+The agent commits on a branch inside the sandbox and you pull its work with `cs fetch` (git
 remote `sandbox-<name>`; `cs` starts the sandbox first, since sbx removes that remote while it
 is stopped), then review and merge as you would a colleague's branch. Fetching treats the sandbox as untrusted:
 every object is verified (`transfer.fsckObjects`), submodules are never fetched, `FETCH_HEAD` isn't written, the

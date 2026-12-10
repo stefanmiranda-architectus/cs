@@ -236,3 +236,8 @@ def count_new(project: Path, rev: str, since: str | None = None) -> int | None:
 
 def is_ancestor(project: Path, old: str, new: str) -> bool:
     return git(project, "merge-base", "--is-ancestor", old, new).returncode == 0
+
+
+def count_between(project: Path, old: str, new: str) -> int | None:
+    r = git(project, "rev-list", "--count", f"{old}..{new}")
+    return int(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip().isdigit() else None

@@ -493,6 +493,7 @@ _FF_SCRIPT = (
 
 PUSHED = "Pushed: "
 FETCHED = "Fetched:"
+MERGED = "Merged: "
 
 
 def _section(label: str, text: str, ok: bool = True) -> None:
@@ -1176,7 +1177,11 @@ def sync_cmd(path: Path = typer.Argument(Path("."), help="Project directory (def
     except FetchError as e:
         _section(FETCHED, f"failed: {safe_text_lines(str(e))}", ok=False)
         raise typer.Exit(1)
-    report_fetched(name, project, before)
+    plan = plan_merge(name, project)
+    # the branch cs sync handles itself gets its own line, not the generic review/merge hint
+    report_fetched(name, project, before, merged=plan[0] if plan and plan[1] != "uptodate" else None)
+    if plan:
+        merge_current(name, project, plan)
 
 
 @app.command()
@@ -1200,9 +1205,10 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}" + ("" if n == 1 else "es" if word.endswith(("ch", "sh", "s", "x")) else "s")
 
 
-def report_fetched(name: str, project: Path, before: dict[str, str]) -> None:
+def report_fetched(name: str, project: Path, before: dict[str, str], merged: Optional[str] = None) -> None:
     """After a fetch: which of the agent's branches are new or changed, counting only commits you
-    don't have yet, plus commands to review and merge the first one."""
+    don't have yet, plus commands to review and merge the first one (not `merged`, the branch
+    `cs sync` already fast-forwarded)."""
     after = repocopy.sandbox_heads(project, name)
     rows = []  # (kind, branch, text)
     for branch, sha in sorted(after.items()):
@@ -1233,13 +1239,143 @@ def report_fetched(name: str, project: Path, before: dict[str, str]) -> None:
     for kind, branch, text in rows:  # same stream as the heading, so they stay together when piped
         typer.echo(f"  {kind:<9} {safe_text(branch):<{width}}  {text}", err=True)
     # ready-to-paste commands for the first plainly named branch (others could hold shell characters)
-    plain = next((r[1] for r in rows if _PLAIN.fullmatch(r[1])), None)
+    unmerged = [r for r in rows if r[1] != merged]
+    if not unmerged:
+        return
+    plain = next((r[1] for r in unmerged if _PLAIN.fullmatch(r[1])), None)
     ref = shell_quote(f"{remote_name(name)}/{plain}") if plain else f"{remote_name(name)}/<branch>"
     base = current_branch(project) or "HEAD"
     typer.echo(f"To review a branch and then merge it, e.g. {plain}:" if plain
                else "To review a branch and then merge it:", err=True)
     typer.echo(f"  git log -p {shell_quote(base)}..{ref}", err=True)
     typer.echo(f"  git merge {ref}", err=True)
+
+
+# Files that can make your machine run something when you open, build, test or enter the project
+# (direnv, editor/agent/devcontainer config, hooks, package scripts, build files). A heuristic, matched
+# case-insensitively on the path and on the file name.
+_RUNS_CODE = (
+    ".envrc", ".vscode/*", ".idea/*", ".devcontainer/*", ".husky/*", ".githooks/*", ".github/*",
+    ".pre-commit-config.yaml", "lefthook.yml", ".npmrc", ".yarnrc*", "package.json",
+    "makefile", "gnumakefile", "*.mk", "justfile", "taskfile.y*ml", "*.sh", "*.ps1", "*.bat", "*.cmd",
+    ".claude/*", ".mcp.json", "claude.md", "agents.md", ".cursor/*",
+    "pyproject.toml", "setup.py", "setup.cfg", "conftest.py", "tox.ini", "noxfile.py",
+    "*.csproj", "*.fsproj", "*.sln", "*.props", "*.targets", "nuget.config", ".config/dotnet-tools.json",
+    "build.rs", ".cargo/*", "build.gradle*", "pom.xml", ".mise.toml", "mise.toml", ".tool-versions",
+    "flake.nix", "docker-compose*.y*ml", "compose*.y*ml", "dockerfile*",
+)
+# Files that change what git itself does on checkout (filters, LFS, submodules): never fast-forwarded
+# without you; you merge those by hand after reading them.
+_GIT_CONTROL = (".gitattributes", ".lfsconfig", ".gitmodules")
+
+
+def _runs_code(path: str) -> bool:
+    low = path.lower()
+    name = low.rsplit("/", 1)[-1]
+    return any(fnmatch.fnmatchcase(low, p) or fnmatch.fnmatchcase(name, p) for p in _RUNS_CODE)
+
+
+def _changed_paths(project: Path, ours: str, theirs: str) -> Optional[list[str]]:
+    r = git(project, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-relative",
+            "--no-textconv", ours, theirs)
+    return [p for p in r.stdout.split("\0") if p] if r.returncode == 0 else None
+
+
+def _would_clobber(project: Path, ours: str, paths: list[str]) -> list[str]:
+    """Paths (or parent folders of them) that exist in your folder but aren't tracked on your branch,
+    e.g. a gitignored .env: git treats ignored files as expendable and would overwrite them."""
+    tracked = set(git(project, "ls-tree", "-r", "-z", "--name-only", "--full-tree", ours).stdout.split("\0"))
+    bad = []
+    for p in paths:
+        parts = p.split("/")
+        for i in range(1, len(parts) + 1):
+            sub = "/".join(parts[:i])
+            if sub in tracked:
+                continue
+            if os.path.lexists(project / sub):
+                # a folder of yours is fine as a parent if git tracks files in it, otherwise it's yours alone
+                if i < len(parts) and (project / sub).is_dir() and not (project / sub).is_symlink():
+                    continue
+                bad.append(sub)
+                break
+    return bad
+
+
+def plan_merge(name: str, project: Path) -> Optional[tuple[str, str, str, str]]:
+    """What `cs sync` can do with your checked-out branch after fetching: (branch, what, yours, the
+    agent's), what = "ff" | "uptodate" | "diverged"; None when you're on a detached HEAD or the
+    agent has no branch of that name."""
+    branch = current_branch(project)
+    if branch is None:
+        return None
+    theirs = repocopy.sandbox_heads(project, name).get(branch)
+    ours = git(project, "rev-parse", "-q", "--verify", f"refs/heads/{branch}^{{commit}}").stdout.strip()
+    if theirs is None or not ours:
+        return None
+    if ours == theirs or repocopy.is_ancestor(project, theirs, ours):
+        return branch, "uptodate", ours, theirs
+    if repocopy.is_ancestor(project, ours, theirs):
+        return branch, "ff", ours, theirs
+    return branch, "diverged", ours, theirs
+
+
+def _list(paths: list[str], limit: int = 8) -> str:
+    return ", ".join(safe_text(p) for p in paths[:limit]) + (f", ... ({len(paths)} in all)" if len(paths) > limit else "")
+
+
+def merge_current(name: str, project: Path, plan: tuple[str, str, str, str]) -> None:
+    """Fast-forward your checked-out branch to the agent's branch of the same name, when that only
+    adds the agent's commits on top of yours (never a merge commit, never a rewrite), and only when
+    it can't overwrite anything of yours or change what git runs on checkout."""
+    branch, what, ours, theirs = plan
+    shown = safe_text(branch)  # same name as the agent's branch: escape it
+    plain = _PLAIN.fullmatch(branch) is not None
+    hint = shell_quote(f"{remote_name(name)}/{branch}") if plain else f"{remote_name(name)}/<branch>"
+    review = f"git log -p {shell_quote(branch) if plain else 'HEAD'}..{hint}"
+    if what == "uptodate":
+        _section(MERGED, f"{shown} already has the agent's commits")
+        return
+
+    def refuse(why: str, merge: bool = True) -> None:
+        _section(MERGED, f"not merged: {why}", ok=False)
+        typer.echo(f"  review: {review}", err=True)
+        if merge:
+            typer.echo(f"  merge:  git merge {hint}", err=True)
+
+    paths = _changed_paths(project, ours, theirs)
+    risky = [p for p in paths or [] if _runs_code(p)]
+    if what == "diverged":
+        refuse(f"your {shown} and the agent's {shown} have diverged; merge it yourself")
+    elif paths is None:
+        refuse("git couldn't list what the agent changed")
+    elif ctl := [p for p in paths if p.rsplit("/", 1)[-1].lower() in _GIT_CONTROL]:
+        refuse(f"the agent changed {_list(ctl)}, which control what git runs when it checks files out; "
+               "read them before merging")
+    elif clobber := _would_clobber(project, ours, paths):
+        refuse(f"that would overwrite files of yours that git doesn't track (e.g. gitignored): {_list(clobber)}. "
+               "A plain `git merge` would overwrite them too; move them aside first if you want the agent's "
+               "version, or ask the agent to remove them from its branch", merge=False)
+    elif current_branch(project) != branch or git(project, "rev-parse", "HEAD").stdout.strip() != ours:
+        refuse("you switched branches or committed while `cs sync` ran; run it again")
+    elif git(project, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
+        refuse("a merge is in progress in your repo; finish or abort it first")
+    else:
+        # The agent's commits are untrusted: no hooks run (git() disables them), no autostash, and git
+        # refuses to overwrite uncommitted changes of yours. The checked tip is passed, not the ref.
+        r = git(project, "merge", "--ff-only", "--no-autostash", "--no-edit", "-q", theirs)
+        if r.returncode != 0:
+            err = safe_text_lines(r.stderr.strip())[:600] or "unknown error"
+            refuse(f"git couldn't fast-forward {shown} (often: uncommitted changes in files the agent changed; "
+                   f"commit or stash, then `cs sync` again): {err}")
+        else:
+            n = repocopy.count_between(project, ours, theirs)
+            _section(MERGED, f"{shown} fast-forwarded to the agent's commits"
+                             + (f" (+{_plural(n, 'commit')})" if n else ""))
+            typer.echo(f"  review: git log -p {ours}..HEAD", err=True)
+            typer.echo(f"  undo:   git reset --keep {ours}   (before you commit on top)", err=True)
+    if risky:
+        warn(f"the agent changed files that can run code on your machine when you open, build or test the "
+             f"project; check them first: {_list(risky)}")
 
 
 @app.command()
