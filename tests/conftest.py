@@ -14,3 +14,14 @@ def cfg(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "STATE_FILE", d / "state.json")
     config.ensure()
     return d
+
+
+@pytest.fixture(autouse=True)
+def no_debian_lookup(monkeypatch):
+    """Tests never ask Debian's package index; every name counts as found unless a test says otherwise."""
+    from claude_sandbox import tools
+
+    def madison(pkg):
+        return [{pkg: {"stable": {"1.0-1": {"architectures": ["amd64", "arm64"]}}}}]
+
+    monkeypatch.setattr(tools, "_madison", madison)

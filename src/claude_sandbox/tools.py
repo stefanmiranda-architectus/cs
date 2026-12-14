@@ -10,8 +10,11 @@ servers), so the developer adds them here. Each entry in the project's list is o
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -221,12 +224,47 @@ def kind(entry: str) -> str:
     return "apt" if entry.startswith(APT_PREFIX) else "stack" if _STACK.fullmatch(entry) else "custom"
 
 
+# The sandbox image is Docker Hardened Images Debian 13; `apt:` packages must exist in that release.
+DEBIAN_SUITE = "trixie"
+_MADISON = "https://api.ftp-master.debian.org/madison"
+
+
+def _madison(pkg: str) -> object:
+    """Debian's package index for one binary package in DEBIAN_SUITE (JSON). Raises OSError/ValueError."""
+    url = f"{_MADISON}?{urllib.parse.urlencode({'package': pkg, 'f': 'json', 's': DEBIAN_SUITE})}"
+    with urllib.request.urlopen(url, timeout=10) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def debian_has(pkg: str) -> bool | None:
+    """Does Debian (DEBIAN_SUITE) have a binary package of this name? None if it can't be checked now."""
+    try:
+        data = _madison(pkg)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    # {pkg: {suite: {version: {"architectures": [...]}}}}; a source package alone isn't installable
+    for d in data:
+        suites = d.get(pkg) if isinstance(d, dict) else None
+        for versions in (suites.values() if isinstance(suites, dict) else ()):
+            for v in (versions.values() if isinstance(versions, dict) else ()):
+                archs = v.get("architectures") if isinstance(v, dict) else None
+                if isinstance(archs, list) and any(a != "source" for a in archs):
+                    return True
+    return False
+
+
 def apt_spec(pkg: str) -> str:
     if not _apt_ok(pkg):
         raise ToolsError(f"'{pkg}' is not a valid Debian package name")
+    # Retry only what can be transient (mirror or apt lock); if apt can't even plan the install
+    # (unknown package, no candidate), fail at once with apt's own message.
     retry = ("for i in 1 2 3 4 5 6 7 8 9 10 11 12; do "
-             "apt-get -o DPkg::Lock::Timeout=60 update && "
-             f"apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends {pkg} && exit 0; "
+             "if apt-get -o DPkg::Lock::Timeout=60 update; then "
+             f"apt-get -o DPkg::Lock::Timeout=60 install -s --no-install-recommends {pkg} >/dev/null || "
+             f"{{ echo \"apt cannot install {pkg}\" >&2; exit 1; }}; "
+             f"apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends {pkg} && exit 0; fi; "
              "sleep 5; done; exit 1")
     return f"""\
 # syntax=docker/sandbox-kit:3

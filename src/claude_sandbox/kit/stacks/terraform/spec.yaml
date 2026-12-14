@@ -1,0 +1,45 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: mixin
+displayName: Terraform (HashiCorp)
+version: "1.0.0"
+
+# Terraform isn't packaged by Debian (it has been under the BSL since 1.6), so this downloads the latest
+# release from HashiCorp. The SHA256SUMS file must carry a valid signature from HashiCorp's release key,
+# pinned here by fingerprint (https://www.hashicorp.com/security), and the zip must match it.
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      install:
+        allow:
+          # latest version, release files, HashiCorp's public key
+          - api.releases.hashicorp.com
+          - releases.hashicorp.com
+          - www.hashicorp.com
+      runtime:
+        allow:
+          # `terraform init`: the registry, and HashiCorp-published providers
+          - registry.terraform.io:443
+          - releases.hashicorp.com:443
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: >-
+            sh -c 'set -eu; command -v terraform >/dev/null && exit 0;
+            fpr=C874011F0AB405110D02105534365D9472D7468F; t=$(mktemp -d); trap "rm -rf $t" EXIT; cd "$t";
+            v=$(curl -fsSL --retry 3 https://api.releases.hashicorp.com/v1/releases/terraform/latest | jq -r .version);
+            case "$v" in ""|*[!0-9.]*) echo "unexpected Terraform version: $v" >&2; exit 1;; esac;
+            a=$(dpkg --print-architecture); z=terraform_${v}_linux_$a.zip; s=terraform_${v}_SHA256SUMS;
+            u=https://releases.hashicorp.com/terraform/$v;
+            for f in "$z" "$s" "$s.sig"; do curl -fsSL --retry 3 -o "$f" "$u/$f"; done;
+            curl -fsSL --retry 3 -o key.asc https://www.hashicorp.com/.well-known/pgp-key.txt;
+            mkdir -m 700 gnupg; GNUPGHOME="$t/gnupg" gpg --batch --quiet --import key.asc;
+            GNUPGHOME="$t/gnupg" gpg --batch --export "$fpr" > hashicorp.gpg;
+            [ -s hashicorp.gpg ] || { echo "HashiCorp release key $fpr not found" >&2; exit 1; };
+            gpgv --keyring "$t/hashicorp.gpg" "$s.sig" "$s";
+            awk -v z="$z" "\$2 == z" "$s" | grep . | sha256sum -c -;
+            unzip -o -q "$z" terraform -d /usr/local/bin; chmod 755 /usr/local/bin/terraform;
+            cd /; terraform version'
+          description: Install Terraform (latest, signature-verified)

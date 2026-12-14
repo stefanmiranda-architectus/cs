@@ -1012,6 +1012,28 @@ def _print_network(entry: str, d: Path) -> None:
             info(f"{_show(entry)} allows network access ({phase}): {', '.join(_show(h) for h in names)}")
 
 
+def _check_apt(entries: list[str], listed: list[str]) -> None:
+    """Refuse apt: entries Debian has no package for (the install would only fail inside the sandbox)."""
+    missing: list[str] = []
+    for e in entries:
+        pkg = e[len(tools.APT_PREFIX):]
+        found = tools.debian_has(pkg)
+        if found is None:
+            warn(f"couldn't check that Debian {tools.DEBIAN_SUITE} has a package named {pkg}; adding it anyway")
+        elif not found:
+            missing.append(pkg)
+    if not missing:
+        return
+    lines = [f"Debian {tools.DEBIAN_SUITE} has no package named {', '.join(missing)}."]
+    for pkg in missing:
+        if pkg in tools.stacks():
+            lines.append(f"{pkg} is a ready-made stack: `cs tools add {pkg}`.")
+        if tools.APT_PREFIX + pkg in listed:
+            lines.append(f"Take it off this project's list: `cs tools rm {tools.APT_PREFIX}{pkg}`.")
+    lines.append("Other tools need a kit directory (see `cs tools` in the README).")
+    die("\n".join(lines))
+
+
 @tools_app.command("add")
 def tools_add(
     entries: list[str] = typer.Argument(..., metavar="TOOL...", help="A stack name (e.g. dotnet), apt:<package>, "
@@ -1035,6 +1057,7 @@ def tools_add(
                 new_pins[e] = tools.kit_hash(dirs[e])
     except tools.ToolsError as e:
         die(_show(str(e)))
+    _check_apt([e for e in parsed if tools.kind(e) == "apt"], current)
     for e, h in new_pins.items():
         if pins.get(e) != h:
             _validate_kit(e)

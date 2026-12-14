@@ -1,3 +1,5 @@
+import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -374,3 +376,78 @@ def test_launch_warning_for_pending_tools(project, fake_sbx, monkeypatch):
     warnings.clear()
     cli.warn_pending_tools("claude-proj", project, legacy=True)
     assert len(warnings) == 1 and "cs rebuild" in warnings[0]
+
+
+def test_terraform_stack():
+    assert "terraform" in tools.stacks()
+    d = tools.kit_dir("terraform")
+    hosts = tools.network_hosts(d)
+    assert ("install", "releases.hashicorp.com") in hosts and ("runtime", "registry.terraform.io:443") in hosts
+    text = (d / "spec.yaml").read_text()
+    assert "C874011F0AB405110D02105534365D9472D7468F" in text and "gpgv" in text and "sha256sum -c" in text
+
+
+def test_apt_kit_fails_fast_on_unknown_package(cfg):
+    text = tools.apt_spec("graphviz")
+    assert "install -s --no-install-recommends graphviz" in text and "apt cannot install graphviz" in text
+
+
+def test_debian_has(monkeypatch):
+    monkeypatch.setattr(tools, "_madison", lambda p: [{"jq": {"stable": {"1.7": {"architectures": ["source", "amd64"]}}}}])
+    assert tools.debian_has("jq") is True
+    monkeypatch.setattr(tools, "_madison", lambda p: [{"glibc": {"stable": {"2.41": {"architectures": ["source"]}}}}])
+    assert tools.debian_has("glibc") is False  # source package only
+    monkeypatch.setattr(tools, "_madison", lambda p: [])
+    assert tools.debian_has("terraform") is False
+    monkeypatch.setattr(tools, "_madison", lambda p: [{}])
+    assert tools.debian_has("terraform") is False
+
+    def offline(p):
+        raise OSError("no network")
+
+    monkeypatch.setattr(tools, "_madison", offline)
+    assert tools.debian_has("jq") is None
+    def garbled(p):
+        raise ValueError("not JSON")
+
+    monkeypatch.setattr(tools, "_madison", garbled)
+    assert tools.debian_has("jq") is None
+    monkeypatch.setattr(tools, "_madison", lambda p: {"error": "x"})
+    assert tools.debian_has("jq") is None
+
+
+def test_add_refuses_package_debian_lacks(project, fake_sbx, monkeypatch):
+    monkeypatch.setattr(tools, "debian_has", lambda p: p != "terraform")
+    r = runner.invoke(cli.app, ["tools", "add", "apt:jq", "apt:terraform"])
+    assert r.exit_code != 0 and "no package named terraform" in r.output
+    assert "cs tools add terraform" in r.output and "cs tools rm" not in r.output
+    assert tools.read(project) == []
+    tools.write(project, ["apt:terraform"])  # added by an older cs
+    r = runner.invoke(cli.app, ["tools", "add", "apt:terraform"])
+    assert r.exit_code != 0 and "cs tools rm apt:terraform" in r.output
+
+
+def test_add_apt_when_debian_unreachable(project, fake_sbx, monkeypatch):
+    monkeypatch.setattr(tools, "debian_has", lambda p: None)
+    r = runner.invoke(cli.app, ["tools", "add", "apt:jq"])
+    assert r.exit_code == 0 and "couldn't check" in r.output and tools.read(project) == ["apt:jq"]
+
+
+def _folded_command(spec: Path) -> str:
+    """The `command: >-` of a stack's install hook, folded the way YAML folds it (lines joined by spaces)."""
+    lines = spec.read_text().splitlines()
+    i = next(n for n, line in enumerate(lines) if line.strip() == "- command: >-")
+    body = []
+    for line in lines[i + 1:]:
+        if line.strip().startswith("description:"):
+            break
+        body.append(line.strip())
+    return " ".join(body)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX shell")
+def test_terraform_command_is_valid_shell():
+    args = shlex.split(_folded_command(tools.STACKS_DIR / "terraform" / "spec.yaml"))
+    assert args[:2] == ["sh", "-c"] and len(args) == 3
+    r = subprocess.run(["sh", "-n", "-c", args[2]], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr

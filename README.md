@@ -150,6 +150,7 @@ cs mount add data                           # show a gitignored folder to the sa
 cs mount ls | cs mount rm data              # (new or removed folders apply from the next `cs rebuild`)
 cs tools ls                                 # base tools, this project's extra tools, ready-made stacks
 cs tools add dotnet                         # a ready-made stack (C#, NuGet)
+cs tools add terraform                      # Terraform (latest, signature-verified)
 cs tools add apt:graphviz apt:jq            # Debian packages
 cs tools add ../our-kit                     # a team-maintained kit directory (outside the project)
 cs tools rm dotnet                          # take it off the list (an installed one needs `cs rebuild`)
@@ -451,8 +452,15 @@ and Azure CLIs, jq, ripgrep and fd. The agent can't install anything else itself
 can't reach Debian or Microsoft download servers. You add tools on your host, per project:
 
 - **Stacks** are ready-made and ship with `cs`. `cs tools add dotnet` gives C# (.NET SDK,
-  NuGet). `cs tools ls` lists them.
-- **`apt:`** installs Debian packages: `cs tools add apt:graphviz apt:postgresql-client`.
+  NuGet). `cs tools add terraform` gives the latest Terraform from HashiCorp: its checksums must be
+  signed by HashiCorp's release key (pinned by fingerprint), and `terraform init` can reach the Terraform
+  registry and HashiCorp's provider downloads. `cs tools ls` lists them.
+- **`apt:`** installs Debian packages: `cs tools add apt:graphviz apt:postgresql-client`. `cs` first
+  asks Debian's package index (api.ftp-master.debian.org) whether Debian 13 (trixie, the sandbox's
+  release) has a binary package of that name, and refuses names it doesn't, such as `terraform` (not in
+  Debian; use the stack). Virtual package names (e.g. `mail-transport-agent`) are refused too: name the
+  real package. If the index can't be reached, `cs` warns and adds the package anyway; inside the sandbox
+  a package apt can't install then fails at once instead of being retried.
 - **Team kits** are directories with a `spec.yaml`, kept **outside** the project (a shared folder or
   a separate repo), so the agent's commits can't change what runs in its sandbox: `cs tools add ../our-kit`.
   `cs` checks it with `sbx kit validate`, prints the hosts it allows and records a checksum of its
