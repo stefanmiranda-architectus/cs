@@ -755,7 +755,7 @@ def run_argv(name: str, project: Path, agent: str, user_args: list[str],
 
 def launch(path: Path, agent_args: list[str], attach: bool = True, mount: bool = False,
            scan: bool = True, agent: Optional[str] = None, dry_run: bool = False,
-           permission_mode: Optional[str] = None) -> None:
+           permission_mode: Optional[str] = None, shell: bool = False) -> None:
     config.ensure()
     wanted = config.agent(agent) if agent is not None else config.agent()
     config.claude_permission_mode(permission_mode)  # fail before touching anything
@@ -809,7 +809,11 @@ def launch(path: Path, agent_args: list[str], attach: bool = True, mount: bool =
             warn("agent arguments are ignored with --detach")
         info(f"Sandbox {name} is ready; attach with `cs open {shell_quote(str(project))}`")
         return
-    argv = run_argv(name, project, use_agent, agent_args, claude_mode=permission_mode)
+    if shell:
+        # sbx exec starts in the sandbox's workspace (the agent's checkout) and starts a stopped sandbox
+        argv = ["exec", "-it", *secrets.run_args(name, project), name, "bash"]
+    else:
+        argv = run_argv(name, project, use_agent, agent_args, claude_mode=permission_mode)
     if dry_run:
         typer.echo(" ".join(["sbx", *(shell_quote(a) for a in argv)]))
         return
@@ -853,6 +857,18 @@ def open_cmd(
         tokens.pop(0)
     launch(path, tokens, attach=not detach, mount=mount, scan=not no_scan, agent=agent, dry_run=dry_run,
            permission_mode=permission_mode)
+
+
+@app.command()
+def shell(
+    path: Path = typer.Argument(Path("."), help="Project directory (default: current)."),
+    no_scan: bool = typer.Option(False, "--no-scan", help="Skip the secret scan when creating a sandbox."),
+    dry_run: bool = typer.Option(False, "--dry-run", hidden=True,
+                                 help="Prepare the sandbox, then print the `sbx exec` command instead of running it."),
+) -> None:
+    """Open a bash shell in the project's sandbox (no agent), creating it if needed. `exit` leaves the
+    shell; the sandbox keeps running."""
+    launch(path, [], scan=not no_scan, dry_run=dry_run, shell=True)
 
 
 @app.command()

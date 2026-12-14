@@ -102,6 +102,22 @@ def test_launch_claude_by_default(world):
     assert world.attached == [["run", "--name", name, *["--", "--settings", agents.claude_mode_settings("auto")]]]
 
 
+def test_shell_execs_bash_instead_of_the_agent(world):
+    cli.launch(world.project, [], shell=True)
+    (create,) = world.creates()
+    name = create[create.index("--name") + 1]
+    assert world.attached == [["exec", "-it", name, "bash"]]
+    world.attached.clear()
+    cli.launch(world.project, [], shell=True)  # existing sandbox: no second create
+    assert len(world.creates()) == 1 and world.attached == [["exec", "-it", name, "bash"]]
+
+
+def test_shell_command(world):
+    r = runner.invoke(cli.app, ["shell", str(world.project)])
+    assert r.exit_code == 0, r.output
+    assert world.attached and world.attached[0][:2] == ["exec", "-it"] and world.attached[0][-1] == "bash"
+
+
 def test_launch_copilot_create_and_run(world):
     cli.launch(world.project, ["--continue"], agent="copilot")
     (create,) = world.creates()

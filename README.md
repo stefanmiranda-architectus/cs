@@ -136,6 +136,7 @@ cs                                          # same as `cs .`
 cs ~/some/repo                              # same as `cs open ~/some/repo`
 cs open ~/some/repo -- --continue           # a given path; args after -- go to the agent
 cs open -d .                                # create/prepare without attaching
+cs shell [PATH]                             # a bash shell in the sandbox instead of the agent
 cs open --agent copilot .                   # new sandbox with GitHub Copilot CLI instead of Claude Code
 
 cs up [service...]                          # start the project's docker compose services in the sandbox
